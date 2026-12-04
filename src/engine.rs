@@ -143,6 +143,9 @@ pub struct FrameSnap {
 #[derive(Default)]
 struct SliderRuntime {
     tracking: bool,
+    /// Exact sub-step `DrawableSlider.Tracking` transition timeline `(time, tracking)`
+    /// recorded while `!DrawableSlider.Judged` (drives `FollowCircle` press/release).
+    tracking_events: Vec<(f64, bool)>,
     time_to_accept_any_key_after: Option<f64>,
     last_pressed_actions: Vec<Action>,
     head_hit_action: Option<Action>,
@@ -423,6 +426,15 @@ impl Engine {
     /// The OD hit windows (great/ok/meh, ms) used for this run.
     pub fn windows(&self) -> HitWindows {
         self.windows
+    }
+
+    /// Exact sub-step `DrawableSlider.Tracking` transitions `(time, tracking)`
+    /// for object `obj_idx` while unjudged (empty for non-sliders).
+    pub fn slider_tracking_events(&self, obj_idx: usize) -> &[(f64, bool)] {
+        self.runtime
+            .get(obj_idx)
+            .map(|rt| rt.slider.tracking_events.as_slice())
+            .unwrap_or(&[])
     }
 
     // ------------------------------------------------------------------
@@ -1480,12 +1492,17 @@ impl Engine {
         let end_time = self.objects[obj_idx].end_time;
         let valid_position = self.is_mouse_in_follow_area(obj_idx, t, was_tracking);
 
-        self.runtime[obj_idx].slider.tracking =
+        let new_tracking =
             (!all_judged || t <= end_time) && valid_position && valid_tracking_action;
+        if new_tracking != was_tracking && !self.runtime[obj_idx].judged {
+            self.runtime[obj_idx].slider.tracking_events.push((t, new_tracking));
+        }
+        self.runtime[obj_idx].slider.tracking = new_tracking;
     }
 
     fn update_tracking_with(&mut self, obj_idx: usize, t: f64, valid_position: bool) {
         // Used by PostProcessHeadJudgement: tracking = (!allJudged || t <= end) && valid && anyValidAction
+        let was_tracking = self.runtime[obj_idx].slider.tracking;
         let head_hit_action = self.runtime[obj_idx].slider.head_hit_action;
         let mut valid_tracking_action = false;
         let mut new_last = Vec::new();
@@ -1499,8 +1516,12 @@ impl Engine {
 
         let all_judged = self.slider_all_judged(obj_idx);
         let end_time = self.objects[obj_idx].end_time;
-        self.runtime[obj_idx].slider.tracking =
+        let new_tracking =
             (!all_judged || t <= end_time) && valid_position && valid_tracking_action;
+        if new_tracking != was_tracking && !self.runtime[obj_idx].judged {
+            self.runtime[obj_idx].slider.tracking_events.push((t, new_tracking));
+        }
+        self.runtime[obj_idx].slider.tracking = new_tracking;
     }
 
     fn is_valid_tracking_action(&self, obj_idx: usize, t: f64, action: Action, hit_action: Option<Action>) -> bool {
