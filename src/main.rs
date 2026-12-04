@@ -92,19 +92,19 @@ fn main() {
 
     if json {
         println!("{{");
-        println!("  \"player\": {:?}", rep.header.player_name);
-        println!("  \"mods\": {:?}", mods.describe());
-        println!("  \"mode\": {:?}", if classic { "classic" } else { "lazer" });
-        println!("  \"total_score\": {}", score.total_score());
-        println!("  \"classic_display_score\": {}", score.classic_display_score());
-        println!("  \"max_combo\": {}", score.highest_combo);
-        println!("  \"accuracy\": {}", score.accuracy());
+        println!("  \"player\": {:?},", rep.header.player_name);
+        println!("  \"mods\": {:?},", mods.describe());
+        println!("  \"mode\": {:?},", if classic { "classic" } else { "lazer" });
+        println!("  \"total_score\": {},", score.total_score());
+        println!("  \"classic_display_score\": {},", score.classic_display_score());
+        println!("  \"max_combo\": {},", score.highest_combo);
+        println!("  \"accuracy\": {},", score.accuracy());
         match score.unstable_rate() {
-            Some(ur) => println!("  \"unstable_rate\": {}", ur),
-            None => println!("  \"unstable_rate\": null"),
+            Some(ur) => println!("  \"unstable_rate\": {},", ur),
+            None => println!("  \"unstable_rate\": null,"),
         }
-        println!("  \"counts\": {{ \"300\": {}, \"100\": {}, \"50\": {}, \"miss\": {} }}", n300, n100, n50, nmiss);
-        println!("  \"replay_header\": {{ \"score\": {}, \"max_combo\": {}, \"300\": {}, \"100\": {}, \"50\": {}, \"miss\": {} }}",
+        println!("  \"counts\": {{ \"300\": {}, \"100\": {}, \"50\": {}, \"miss\": {} }},", n300, n100, n50, nmiss);
+        println!("  \"replay_header\": {{ \"score\": {}, \"max_combo\": {}, \"300\": {}, \"100\": {}, \"50\": {}, \"miss\": {} }},",
             rep.header.total_score, rep.header.max_combo, rep.header.count300, rep.header.count100, rep.header.count50, rep.header.misses);
         println!("  \"events\": {}", score.hit_events.len());
         println!("}}");

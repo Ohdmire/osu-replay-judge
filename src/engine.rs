@@ -295,6 +295,9 @@ fn path_position_at(obj: &ProcObject, progress: f64) -> Vec2 {
 /// Interpolated cursor position at time `t` (`FramedReplayInputHandler`
 /// semantics: exact at a consumed frame, linear towards the next otherwise).
 fn interpolate_cursor(frames: &[ReplayFrame], next_frame: usize, t: f64) -> Vec2 {
+    if frames.is_empty() {
+        return Vec2::new(OBJECT_RADIUS_CENTER.0, OBJECT_RADIUS_CENTER.1);
+    }
     if next_frame > 0 && frames[next_frame - 1].time == t {
         let f = &frames[next_frame - 1];
         return Vec2::new(f.position.0, f.position.1);
@@ -649,7 +652,9 @@ impl Engine {
             && next_frame > 0;
 
         // Cursor at this time (interpolated between the current and next frame).
-        let cursor = if frame_consumed {
+        let cursor = if frames.is_empty() {
+            Vec2::new(OBJECT_RADIUS_CENTER.0, OBJECT_RADIUS_CENTER.1)
+        } else if frame_consumed {
             let f = &frames[next_frame - 1];
             Vec2::new(f.position.0, f.position.1)
         } else {
@@ -1776,7 +1781,15 @@ impl Engine {
             prev_t = e.time;
 
             let is_tick = e.label.starts_with("tick");
-            let mut amount = h::increase_for(e.result, is_tick, self.hp_drain) * hp_multiplier;
+            let base_amount = h::increase_for(e.result, is_tick, self.hp_drain);
+            // `OsuLegacyHealthProcessor.GetHealthIncreaseFor`: misses return
+            // early WITHOUT multiplying by `HpMultiplierNormal`; only positive
+            // gains scale with `hp_multiplier`.
+            let mut amount = if base_amount > 0.0 {
+                base_amount * hp_multiplier
+            } else {
+                base_amount
+            };
 
             if !self.classic && e.label != "smax" {
                 let obj = &self.objects[e.object_index];
