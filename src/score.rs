@@ -394,14 +394,16 @@ impl ScoreProcessor {
             }
 
             event_count += 1;
-            // `HitEventExtensions.CalculateUnstableRate` divides by the
-            // gameplay rate "to account for TimeOffset scaling with
-            // gameplay rate" — lazer's TimeOffset lives on the
-            // rate-adjusted clock. This engine's offsets are already map
-            // time (the rate-adjusted value divided by the rate), so the
-            // division is pre-applied; dividing again would normalise
-            // twice (UR off by exactly the rate on DT/HT replays).
-            let current_value = e.time_offset;
+            // `HitEventExtensions.CalculateUnstableRate` divides `TimeOffset`
+            // (beatmap ms on the gameplay clock) by `GameplayRate` so UR is in
+            // real wall-clock ms (converted UR: DT 1.5x divides by 1.5, HT
+            // 0.75x divides by 0.75).
+            let rate = if e.gameplay_rate.is_finite() && e.gameplay_rate > 0.0 {
+                e.gameplay_rate
+            } else {
+                1.0
+            };
+            let current_value = e.time_offset / rate;
             let next_mean = mean + (current_value - mean) / event_count as f64;
             sum_of_squares += (current_value - mean) * (current_value - next_mean);
             mean = next_mean;
@@ -412,5 +414,46 @@ impl ScoreProcessor {
         } else {
             Some(10.0 * (sum_of_squares / event_count as f64).sqrt())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unstable_rate_divides_by_gameplay_rate_like_lazer() {
+        // Matches `UnstableRateTest.TestStaticRateChange`:
+        // offsets [-150, -150, +150, +150] at 1.5x -> real offsets ±100 -> UR = 1000.
+        let mut sp = ScoreProcessor::new(1.0);
+        let j = Judgement { max_result: HitResult::Great };
+        for (i, off) in [-150.0, -150.0, 150.0, 150.0].into_iter().enumerate() {
+            sp.apply_result(j, HitResult::Great, (i as f64) * 100.0, off, true, 1.5);
+        }
+        let ur = sp.unstable_rate().unwrap();
+        assert!((ur - 1000.0).abs() < 1e-9, "DT 1.5x UR should be 1000, got {ur}");
+
+        // Matches `UnstableRateTest.TestDynamicRateChange`:
+        // (-50/0.5, +75/0.75, -100/1.0, +125/1.25) = (-100, +100, -100, +100) -> UR = 1000.
+        let mut sp2 = ScoreProcessor::new(1.0);
+        for (i, (off, rate)) in [(-50.0, 0.5), (75.0, 0.75), (-100.0, 1.0), (125.0, 1.25)]
+            .into_iter()
+            .enumerate()
+        {
+            sp2.apply_result(j, HitResult::Great, (i as f64) * 100.0, off, true, rate);
+        }
+        let ur2 = sp2.unstable_rate().unwrap();
+        assert!((ur2 - 1000.0).abs() < 1e-9, "dynamic rate UR should be 1000, got {ur2}");
+
+        // Classic slider heads (`LargeTickHit` with `has_windows = true`) count;
+        // misses and empty-window hits do not.
+        let mut sp3 = ScoreProcessor::new(1.0);
+        let j_cl = Judgement { max_result: HitResult::LargeTickHit };
+        sp3.apply_result(j_cl, HitResult::LargeTickHit, 100.0, -30.0, true, 1.5);
+        sp3.apply_result(j_cl, HitResult::LargeTickHit, 200.0, 30.0, true, 1.5);
+        sp3.apply_result(j, HitResult::Miss, 300.0, 200.0, true, 1.5);
+        sp3.apply_result(j_cl, HitResult::LargeTickHit, 400.0, 200.0, false, 1.5);
+        let ur3 = sp3.unstable_rate().unwrap();
+        assert!((ur3 - 200.0).abs() < 1e-9, "CL head DT 1.5x UR should be 200, got {ur3}");
     }
 }
