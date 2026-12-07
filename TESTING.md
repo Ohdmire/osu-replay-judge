@@ -24,24 +24,21 @@ Statistics（300/100/50/miss）为参照，批量比对模拟结果。
 每个判定事件；`difftool.py` 逐事件比对 7 个字段：
 **时间 / 物件 / 判定结果 / combo / 分数 / acc / UR**。
 
-运行方式（环境变量控制）：
+运行方式（环境变量控制，批量 manifest 模式）：
 
 ```
-cd D:\Github\osu
-OSU_JUDGE_MAP=<path.osu> OSU_JUDGE_REPLAY=<path.osr> \
-OSU_JUDGE_OUT=<out.tsv> [OSU_JUDGE_CLASSIC=1] [OSU_JUDGE_MODS=<bits>] \
-dotnet test osu.Game.Rulesets.Osu.Tests -c Debug \
-  --filter "FullyQualifiedName~TestSceneReplayJudgeHarness.RunReplay"
+cd /home/xiaobing/文档/GitHub/osu
+OSU_JUDGE_BATCH=<manifest.json> HARNESS_SELF_CHECK=1 \
+/usr/bin/dotnet test osu.Game.Rulesets.Osu.Tests/osu.Game.Rulesets.Osu.Tests.csproj -c Debug \
+  --filter "FullyQualifiedName~TestSceneReplayJudgeHarness.RunBatch"
 
 # Rust 侧：
 osu_replay_judge <map.osu> <replay.osr> --timeline t.tsv
-python difftool.py t.tsv <out.tsv>
 ```
 
-- 这是**正确性的唯一基准**：与当前 lazer master 代码逐事件相等
-- 慢（15-90s/个，受 4x 实时节流限制），只抽样跑
-- harness 自身存在非确定性（异步物件加载与节流时钟竞争，同输入两次
-  运行个别事件时刻会浮动 ±1 帧），差 1-4 个纯时刻差视为通过
+- 这是**正确性的唯一基准**：与当前 lazer 代码逐事件相等
+- C# harness 已修复初始 `manualClock` 60Hz 格点对齐并增加每步有界 catch-up 循环，
+  消除了 Debug 构建约 10ms 抽帧截断导致的 DT 非确定性偏差
 
 ### 3. 数据库全量批跑（回归）
 
@@ -60,6 +57,8 @@ python difftool.py t.tsv <out.tsv>
 | 随机抽样（seed=42） | 10 | 上述全量中随机 | 5 stable + 5 lazer，nomod/DT |
 | 重点模式抽样 | 4 | 与存储统计不吻合的近期分数 | 纯 combo 差 / 300↔100 边界两类模式 |
 | CL 验证抽样 | 2 | 与存储统计不吻合的 legacy 分数 | classic 模式准确性 |
+| 2026-12 深度审计当前 lazer 差集 | 119 | `client.realm`（`osr_ver >= 30000017`） | 当前版本元数据不吻合的全部 119 条 lazer 回放 |
+| 2026-12 深度审计 stable 分层集 | 48 | `client.realm`（47 条全 21 mod 分层）+ 磁盘 DT 谱 | Classic 模式全 mod 组合（含 `Mayday [2B]`、DT/HD/HR/NF/SV2 等） |
 
 ## 三、结果汇总
 
@@ -89,6 +88,17 @@ classic（stable 回放）路径累计 19 组：14 组完全零差异、4 组各
 个**完全同毫秒**的连发 spinner）——事件流的中间 combo 序列在连发段
 有顺序差，但**最终分数/combo/计数完全一致**（1657309 / 1611 / 全同），
 属同毫秒嵌套 tick 与 body 判定交织的最深边缘。**
+
+### 2026-12 深度源码审计与 167 组批量 C# 对照
+
+从本机 `client.realm` 提取 12,037 条有效 osu!std 记录后，针对最新 lazer（`osr_ver >= 30000017`）全部 119 条元数据差集及 48 条全 mod 分层 stable 回放，用修复后的 `TestSceneReplayJudgeHarness` 与 Rust 版逐事件对比（共 283,863 个判定事件）：
+
+| 数据集 | 回放数 | 总事件数 | 判定/combo/分数/acc/UR 零差异 | 说明 |
+|--------|-------:|---------:|-----------------------------:|------|
+| 当前 lazer 差集（`>= 30000017`） | 119 | 204,290 | **119 / 119** | 仅 2 条余极微日志口径/浮点差：`12209` 滑条末端 0.0002ms 舍入；`11848` 1 处 0.0001ms 舍入及 2 处 `tail`（`MaximumJudgementOffset=0`）`Result.TimeAbsolute` vs 帧时间 `t`（2ms） |
+| stable 分层全 mod 集（含 `Mayday [2B]` / `Blooming Lily DT`） | 48 | 79,573 | **48 / 48** | 修复经典滑条头生命周期后，`Mayday [2B]` 两条从 2,687/2,735 差异归零；仅 `Burning Star` 余 1 处滑条 0.0002ms 浮点舍入，`Scattered Faith` 余 20 处转盘 `stick ignoremiss` 的 `TimeAbsolute` vs 帧时间 `t`（5-6ms） |
+
+单元测试：`osu-replay-judge`（`cargo test`）**11/11 passed**，`osu-parse`（`cargo test`）**75/75 passed**。
 
 ### 数据库全量（11631 对，按游玩年份）
 
@@ -129,12 +139,20 @@ classic 模式重判也与 stable 存储值不同**（ModClassic 是对 stable �
 | 12 | 输入状态先于按键事件更新（tracking 补判可见新按键） | score11166 repeat | tracking 建立 |
 | 13 | 速度的 f32 乘法（`100f × SliderMultiplier` 单精度舍入） | 1 ulp 时长差翻转球位 | 边界时刻 |
 | 14 | head `HitAction` 首次悬停按压即记录（`??=`，无论结果） | tracking 按键约束 | tracking 连续性 |
+| 15 | 同帧 `Left`+`Right` 改为先释后按 action 顺序逐键分发、`head_hit_action` 移至判定后记录、统一 `time_to_accept_any_key_after` | `GLORYHAMMER`、`Blooming Lily DT` | 双押 slider 断滑条 |
+| 16 | Classic 滑条头输入生命周期遮挡：`DrawableHitObject` 不受 `Alpha/IsPresent` 影响，按 `Expire()`（Hit `+801ms` / Miss `+101ms`）移除 | `Mayday [2B]`（rows 5725/5776） | 重叠物件被误挡或提前穿透 |
+| 17 | 60Hz 参考时钟网格对齐 `frame_step = SIXTY_FRAME_TIME * rate` | `Owaranai Melody` DT+HD | DT 25ms 晶格相位偏移 |
+| 18 | 非 classic 模式 circle / head 超时 miss 调用 `start_time_ordered_handle_hit` | 源码审计 + 单元测试 | 同帧相邻物件 miss 顺序 |
+| 19 | `HitWindows::window_for(HitResult::Miss)` 修正为 `MISS_WINDOW`（400ms）及 `classic_*` 开关拆分 | 源码审计 + 单元测试 | 窗口查询与 mod 子选项粒度 |
+| 20 | `health.rs` `compute_drain_rate` 步长改 `i32::wrapping_mul(2)` 防止死循环；修复 `build_health` 转盘 combo 边界、滑条 combo-end bonus、fail 阈值与 `stick` 免疫 | 源码审计 + 单元测试 | 不收敛谱面卡死与非 classic 血量 |
+| 21 | 转盘旋转速率先按 `f64` 缩放再转 `f32` | 源码审计 | 高速/倍速转盘累计角舍入 |
+| 22 | `osu-parse`：`difficulty_points` 排序去重后解析滑条倍速；v<6 旧版滑条 `apply_stacking_old` 改用 `position + path.position_at(1.0)` | 源码审计 + 单元测试 | 乱序绿点与旧谱面堆叠高度 |
 
 ## 五、已知限制
 
 - Relax / Autopilot / Autoplay / Spun Out 回放显式报错（判定机制特殊）
-- DT 大图的极个别判定时刻受 harness 侧非确定性影响（±1 帧）
-- HP/失败状态、PP 不实现（按需求排除）
+- PP 不实现（按需求排除；HP / 失败状态已由 `health.rs` 实现）
+- 日志时间戳中 `MaximumJudgementOffset = 0` 的非玩家触发嵌套判定（如 `tail` / 转盘 `stick`）：C# harness 记录钳位后的 `Result.TimeAbsolute`（物件理论结束时间），Rust timeline 记录触发判定的帧时间 `t`（不影响任何判定/combo/分数/acc/UR）
 
 ## 六、性能
 

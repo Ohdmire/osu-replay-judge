@@ -126,6 +126,13 @@ classic 路径的低存储吻合率（15-21%）**不是模拟误差**：抽取�
 classic 路径累计 harness 验证 8 组：6 组零差异、3 组各 1-3 个纯时刻差
 （含 classic+DT 组合、2021-2026 各年份）。
 
+### 2026-12 深度审计批量复验（167 组：119 当前 lazer + 48 分层 stable）
+
+修复 C# harness 初始 60Hz 时钟格点对齐与有界 catch-up 循环（消除此前 #11/#12 的 DT 网格抽帧波动），并修复 Rust 端 8 项引擎/血量/解析语义后，基于 `client.realm`（12,037 条 osu!std）抽取两批共计 167 组高覆盖回放重新逐事件对照：
+
+- **当前 lazer（`osr_ver >= 30000017` 全量 119 条元数据差集，204,290 事件）**：**119/119 判定结果 / combo / 分数 / acc / UR 全等**（仅 `12209` 与 `11848` 存在 0.0001~0.0002ms 浮点舍入及 `tail` 日志口径 `Result.TimeAbsolute` vs 帧时间 `t` 的 2ms 差）。
+- **stable / Classic（47 条覆盖全部 21 个 mod 组合 + 磁盘 `Blooming Lily DT`，79,573 事件）**：**48/48 判定结果 / combo / 分数 / acc / UR 全等**（包括 `Mayday [2B]`、`GLORYHAMMER`、`Owaranai Melody`、`Sidetracked Day`；仅 `Burning Star` 余 1 处 0.0002ms 舍入、`Scattered Faith` 余转盘 `stick ignoremiss` 日志口径 5-6ms 差）。
+
 ## 二、执行耗时对比
 
 同一谱面+回放，各自完整判定一遍：

@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](Cargo.toml)
-[![Validation](https://img.shields.io/badge/harness%20validation-37%20cases%20%7C%2030%20exact--zero-brightgreen.svg)](TESTING.md)
+[![Validation](https://img.shields.io/badge/harness%20validation-167%20cases%20%7C%20167%20result--exact-brightgreen.svg)](TESTING.md)
 
 用 Rust 独立实现的 osu!standard 模式回放判定模拟器，以 [osu!lazer](https://github.com/ppy/osu)（2025-08 master）为参照，逐事件复刻其判定语义。
 
@@ -57,7 +57,7 @@ cargo build --release
 - **回放**：stable（.osr legacy，含 DT/NC/HT/HR/EZ/HD/FL/SD/PF/NF）与
   lazer 原生（version ≥ 30000000）；自动按版本选择 classic / lazer 判定路径
 - **不支持**（显式报错）：Relax / Autopilot / Autoplay / Spun Out
-  （判定机制特殊）；HP / 失败状态与 PP 不实现
+  （判定机制特殊）；PP 不实现
 
 ## 实现语义（与 lazer 的一致性）
 
@@ -78,17 +78,18 @@ osu-framework），包括浮点类型与运算顺序（f32 向量、f64 时间�
   的 60fps 帧稳定回放：参考时钟按 1000/60×rate 累积、每游戏帧至多消费一
   个回放帧（在其精确时刻更新）、帧间在 16.67ms 网格补帧、光标帧间线性
   插值、DT 的双迭代网格、`CurvePositionAt` 的 repeat 镜像
-- **输入**：按键按下→圆心半径内 receptor 消费、事件传播顺序、同刻物件
-  降序更新；`LegacyHitPolicy`（stable 音锁、堆叠锁、滑头遮挡）与
-  `StartTimeOrderedHitPolicy`（乱序命中强 miss，且强 miss 先于触发命中计分）
+- **输入**：按键按下→圆心半径内 receptor 消费（同帧多键按左→右逐键更新状态与分发）、
+  事件传播顺序、同刻物件降序更新；`LegacyHitPolicy`（stable 音锁、堆叠锁、
+  Classic 滑条头输入生命周期遮挡至 `Hit` `+801ms` / `Miss` `+101ms` 过期）与
+  `StartTimeOrderedHitPolicy`（乱序命中与超时 miss 均按先后顺序强 miss 并计分）
 - **Note-lock 抖动事件**：每次被 hit policy 拒绝的按下（`ClickAction.Shake`）
   写入 `Engine::shakes`（时间、物件、是否滑条头），供渲染端复刻
   `ShakeContainer` / `DrawableExtensions.Shake` 的 30ms×8px 视觉；不改变
   判定、combo 或计分
 - **Slider**：`SliderInputManager` 的 tracking 状态机（follow 圈、2.4x 扩
-  展半径、头按键约束 `timeToAcceptAnyKeyAfter`、`HitAction` 首按锚定）、
-  晚击头部的补判（`PostProcessHeadJudgement`）、tick/repeat/tail 判定
-  （tail -36ms 宽容、顺序门）、classic 比例判定与 lazer 忽略判定
+  展半径、头按键约束 `timeToAcceptAnyKeyAfter` 在首判与 `PostProcessHeadJudgement`
+  两路径一致执行、`HitAction` 首按锚定）、晚击头部的补判（`PostProcessHeadJudgement`）、
+  tick/repeat/tail 判定（tail -36ms 宽容、顺序门）、classic 比例判定与 lazer 忽略判定
 - **Spinner**：旋转角累积（±180° 归一化、速率缩放）、`SpinnerSpinHistory`
   防倒转计圈、bonus tick（Small/Large）、进度阈值 300/100/50
 - **计分**：`ScoreProcessor` 全状态机（combo、acc、bonus/combo 部分进度、
@@ -128,13 +129,23 @@ crate [osu-parse](../osu-parse)（与 osu-replay-render / osu-storyboard-render
 以真实 `DrawableOsuRuleset` 无头驱动的 C# 基准（位于本地 lazer 仓库的
 `TestSceneReplayJudgeHarness`）逐事件比对 7 个字段：
 
-- **37 组真实回放**（nomod/DT/HD/HR/FL、lazer+stable、2018-2026）：
+- **2026-12 全量源码深度审计与批量 C# 对照**（基于本机 `client.realm`
+  12,037 条 osu!std 回放提取，修复 `osu-replay-judge`、`osu-parse` 与
+  C# harness 初始时钟格点/catch-up 抽帧后）：
+  - **当前 lazer（119 组 `osr_ver >= 30000017` 元数据差集，共 204,290 事件）**：
+    **119/119 判定结果 / combo / 分数 / acc / UR 零差异**
+  - **stable / Classic（48 组覆盖全部 21 个 mod 组合，含 `Mayday [2B]` / DT /
+    HR / HD 等，共 79,573 事件）**：**48/48 判定结果 / combo / 分数 / acc /
+    UR 零差异**（仅极个别滑条 `end_time` 0.0001~0.0002ms 舍入或 `MaximumJudgementOffset=0`
+    的 `TimeAbsolute` vs 帧时间 `t` 日志口径差异）
+- **早期 37 组真实回放**（nomod/DT/HD/HR/FL、lazer+stable、2018-2026）：
   **30 组逐字段全等**，6 组各 1-4 个 ±1 帧时刻差，1 组同毫秒连发
   spinner 极端图（最终分/combo/计数仍全等）
 - **11631 对数据库导出真实配对**全量批跑（103ms/个）：2026 年分数与
   存储统计吻合率 73%（+总分 57%），吻合率随游玩年份递减 = lazer 判定
   规则本身的版本演化
-- 测试过程累计发现并修复 **15 个**判定语义差异
+- 累计排查并修复 **22 个**判定与解析语义差异（含本轮 11 个单元测试 `osu-replay-judge`
+  与 75 个单元测试 `osu-parse`）
 
 详见 [TESTING.md](TESTING.md)（方法/测试集/结果/bug 日志/复现命令）与
 [COMPARISON.md](COMPARISON.md)（一致性详表 + 性能对比）。
