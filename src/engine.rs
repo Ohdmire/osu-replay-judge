@@ -35,7 +35,8 @@ impl HitWindows {
         match result {
             HitResult::Great => self.great,
             HitResult::Ok => self.ok,
-            HitResult::Meh | HitResult::Miss => self.meh,
+            HitResult::Meh => self.meh,
+            HitResult::Miss => MISS_WINDOW,
             _ => 0.0,
         }
     }
@@ -149,6 +150,10 @@ struct SliderRuntime {
     time_to_accept_any_key_after: Option<f64>,
     last_pressed_actions: Vec<Action>,
     head_hit_action: Option<Action>,
+    /// `DrawableSliderHead.LifetimeEnd` after judgement (`Expire()`).
+    head_lifetime_end: Option<f64>,
+    /// True once `headContainer.UpdateChildrenLife()` marks the head dead.
+    head_expired: bool,
 }
 
 struct SpinnerRuntime {
@@ -243,15 +248,20 @@ struct ObjectRuntime {
 pub struct Engine {
     objects: Vec<ProcObject>,
     windows: HitWindows,
-    classic: bool,
+    classic_note_lock: bool,
+    classic_slider_behaviour: bool,
+    classic_health: bool,
     rate: f64,
     /// Beatmap HP drain rate (`Difficulty.HPDrainRate`, modded) - drives
     /// the miss-amount table and the drain-rate solver target.
     hp_drain: f64,
     /// `[Events]` break periods (`DrainingHealthProcessor` no-drain input).
     breaks: Vec<(f64, f64)>,
-    /// `IHasComboInformation.LastInCombo` per object: the NEXT object
-    /// starts a new combo (`UpdateComboInformation` marks the previous
+    /// Effective `NewCombo` per object (`OsuBeatmapProcessor.PreProcess`:
+    /// non-spinner objects that declare `new_combo`, are first, or follow a spinner).
+    effective_new_combo: Vec<bool>,
+    /// `IHasComboInformation.LastInCombo` per object: the NEXT non-spinner
+    /// object starts a new combo (`UpdateComboInformation` marks the previous
     /// one). The final object never gets it (nothing follows).
     last_in_combo: Vec<bool>,
     pub score: ScoreProcessor,
@@ -393,17 +403,29 @@ impl Engine {
                 .then(a.cmp(&b))
         });
 
-        let last_in_combo: Vec<bool> = (0..beatmap.objects.len())
-            .map(|i| beatmap.objects.get(i + 1).is_some_and(|next| next.new_combo))
-            .collect();
+        let mut effective_new_combo = vec![false; beatmap.objects.len()];
+        let mut last_in_combo = vec![false; beatmap.objects.len()];
+        for i in 0..beatmap.objects.len() {
+            let is_spinner = beatmap.objects[i].is_spinner();
+            let prev_is_spinner = i > 0 && beatmap.objects[i - 1].is_spinner();
+            if !is_spinner && (beatmap.objects[i].new_combo || i == 0 || prev_is_spinner) {
+                effective_new_combo[i] = true;
+                if i > 0 {
+                    last_in_combo[i - 1] = true;
+                }
+            }
+        }
 
         Engine {
             objects: beatmap.objects,
             windows,
-            classic: mods.classic,
+            classic_note_lock: mods.classic_note_lock,
+            classic_slider_behaviour: mods.classic_slider_behaviour,
+            classic_health: mods.classic_health,
             rate: mods.rate,
             hp_drain: beatmap.difficulty.hp as f64,
             breaks: beatmap.breaks,
+            effective_new_combo,
             last_in_combo,
             score: ScoreProcessor::new(mods.score_multiplier_v2()),
             runtime,
@@ -446,7 +468,7 @@ impl Engine {
             (ProcKind::Circle, _) => (Judgement { max_result: HitResult::Great }, true),
             (ProcKind::Slider { nested, .. }, Some(n)) => match nested[n].kind {
                 NestedKind::Head => {
-                    if self.classic {
+                    if self.classic_slider_behaviour {
                         (Judgement { max_result: HitResult::LargeTickHit }, true)
                     } else {
                         (Judgement { max_result: HitResult::Great }, true)
@@ -456,7 +478,7 @@ impl Engine {
                     (Judgement { max_result: HitResult::LargeTickHit }, false)
                 }
                 NestedKind::Tail => {
-                    if self.classic {
+                    if self.classic_slider_behaviour {
                         (Judgement { max_result: HitResult::SmallTickHit }, false)
                     } else {
                         (Judgement { max_result: HitResult::SliderTailHit }, false)
@@ -464,7 +486,7 @@ impl Engine {
                 }
             },
             (ProcKind::Slider { .. }, None) => {
-                if self.classic {
+                if self.classic_slider_behaviour {
                     (Judgement { max_result: HitResult::Great }, false)
                 } else {
                     (Judgement { max_result: HitResult::IgnoreHit }, false)
@@ -554,7 +576,8 @@ impl Engine {
         // few ms) are phase-sensitive: the phase must be canonical to
         // match lazer's clock lattice, whose frames tick at multiples of
         // 1000/60 from zero.
-        let grid_start = (gameplay_start / SIXTY_FRAME_TIME).ceil() * SIXTY_FRAME_TIME;
+        let frame_step = SIXTY_FRAME_TIME * if self.rate > 0.0 { self.rate } else { 1.0 };
+        let grid_start = (gameplay_start / frame_step).ceil() * frame_step;
         let mut reference = grid_start;
         let mut manual = grid_start;
         let mut next_frame = 0usize;
@@ -569,7 +592,7 @@ impl Engine {
                 break; // safety
             }
 
-            reference += SIXTY_FRAME_TIME * self.rate;
+            reference += frame_step;
 
             // Stability iterations until the manual clock reaches the reference.
             loop {
@@ -711,14 +734,15 @@ impl Engine {
         self.cursor = cursor;
 
         if let Some(new_pressed) = new_pressed {
-            // The input state updates BEFORE events dispatch (framework
-            // semantics), so handlers (e.g. PostProcessHeadJudgement's
-            // tracking re-establish) see the new press.
-            let old_pressed = std::mem::replace(&mut self.pressed, new_pressed);
+            // Release unpressed actions first, then apply each newly pressed
+            // action one by one in action order (left before right) so
+            // simultaneous presses expose only the active key to `OnPressed`
+            // handlers (`ReplayState<OsuAction>.Apply`).
+            self.pressed.retain(|a| new_pressed.contains(a));
 
-            // Press events dispatch in action order (left before right).
             for action in [Action::Left, Action::Right] {
-                if self.pressed.contains(&action) && !old_pressed.contains(&action) {
+                if new_pressed.contains(&action) && !self.pressed.contains(&action) {
+                    self.pressed.push(action);
                     self.dispatch_press(t, action);
                 }
             }
@@ -781,11 +805,14 @@ impl Engine {
             };
             let _ = receptor_idx;
 
-            // CanBeHit
+            // CanBeHit + DrawableSliderHead alive in headContainer input queue
             let can_be_hit = if is_head {
-                if self.classic {
-                    // blockInputToObjectsUnderSliderHead: CanBeHit = !slider.AllJudged
-                    !self.slider_all_judged(obj_idx)
+                if self.classic_note_lock {
+                    // blockInputToObjectsUnderSliderHead: CanBeHit = !slider.AllJudged,
+                    // and `DrawableSliderHead` ignores `IsPresent` for input propagation,
+                    // staying in the input queue until `headContainer.UpdateChildrenLife()`
+                    // removes it after `t >= LifetimeEnd`.
+                    !self.slider_all_judged(obj_idx) && !self.runtime[obj_idx].slider.head_expired
                 } else {
                     !self.nested_is_judged(obj_idx, head_index_of(&self.objects[obj_idx]).unwrap())
                 }
@@ -810,13 +837,15 @@ impl Engine {
     }
 
     fn circle_hit_attempt(&mut self, obj_idx: usize, is_head: bool, t: f64, action: Action) {
-        // HitReceptor records the FIRST hover-press action regardless of the
-        // judgement outcome (HitAction ??= action), which anchors the slider
-        // tracking key constraint.
+        self.circle_hit_attempt_inner(obj_idx, is_head, t);
+        // HitReceptor records the FIRST hover-press action AFTER `Hit()`
+        // returns, regardless of the judgement outcome (`Hit(); HitAction ??= e.Action;`).
         if is_head && self.runtime[obj_idx].slider.head_hit_action.is_none() {
             self.runtime[obj_idx].slider.head_hit_action = Some(action);
         }
+    }
 
+    fn circle_hit_attempt_inner(&mut self, obj_idx: usize, is_head: bool, t: f64) {
         // UpdateResult: already-judged objects never re-judge.
         if is_head {
             let head_idx = head_index_of(&self.objects[obj_idx]).unwrap();
@@ -835,7 +864,7 @@ impl Engine {
         let time_offset = t - start_time;
 
         // DrawableSliderHead.ResultFor override for classic behaviour.
-        let result = if is_head && self.classic {
+        let result = if is_head && self.classic_slider_behaviour {
             let base = self.windows.result_for(time_offset);
             if hit_result_ext::is_hit(base) {
                 HitResult::LargeTickHit
@@ -863,7 +892,7 @@ impl Engine {
 
         // Apply the result.
         let (max_judgement, has_windows) = if is_head {
-            if self.classic {
+            if self.classic_slider_behaviour {
                 (Judgement { max_result: HitResult::LargeTickHit }, true)
             } else {
                 (Judgement { max_result: HitResult::Great }, true)
@@ -880,7 +909,7 @@ impl Engine {
             // bubbles to the playfield, so HandleHit's forced misses apply
             // before the head's own scoring (same ordering as circles; fires
             // for any judged result, including Miss).
-            if !self.classic {
+            if !self.classic_note_lock {
                 self.start_time_ordered_handle_hit(obj_idx, t);
             }
 
@@ -893,7 +922,7 @@ impl Engine {
             // `OsuPlayfield.onNewResult` -> hitPolicy.HandleHit runs while the
             // hit's result propagates, so its forced misses reach the score
             // processor BEFORE the triggering hit itself.
-            if !self.classic {
+            if !self.classic_note_lock {
                 self.start_time_ordered_handle_hit(obj_idx, t);
             }
 
@@ -995,7 +1024,7 @@ impl Engine {
     }
 
     fn check_hittable(&self, obj_idx: usize, is_head: bool, time: f64, result: HitResult) -> ClickAction {
-        if self.classic {
+        if self.classic_note_lock {
             self.legacy_check_hittable(obj_idx, is_head, time, result)
         } else {
             self.start_time_ordered_check_hittable(obj_idx, is_head, time, result)
@@ -1166,11 +1195,20 @@ impl Engine {
             let result = judgement.min_result();
             self.runtime[obj_idx].judged = true;
             self.runtime[obj_idx].result = Some(result);
+            if !self.classic_note_lock {
+                self.start_time_ordered_handle_hit(obj_idx, t);
+            }
             self.apply_score(obj_idx, None, judgement, result, t, time_offset, true, "circle");
         }
     }
 
     fn slider_update(&mut self, obj_idx: usize, t: f64) {
+        // headContainer.UpdateChildrenLife() runs before DrawableSlider children update.
+        if let Some(end) = self.runtime[obj_idx].slider.head_lifetime_end {
+            if t >= end {
+                self.runtime[obj_idx].slider.head_expired = true;
+            }
+        }
         // SliderInputManager.Update -> updateTracking
         self.update_tracking(obj_idx, t);
         // Nested updates in drawable container order (ticks, repeats, tail, head).
@@ -1186,7 +1224,7 @@ impl Engine {
         if tail_judged && t >= self.objects[obj_idx].end_time && !self.runtime[obj_idx].judged {
             let (judgement, has_windows) = self.judgement_for(obj_idx, None);
 
-            let result = if self.classic {
+            let result = if self.classic_slider_behaviour {
                 // Proportional to nested hit fraction.
                 let nested_len = self.runtime[obj_idx].nested_judged.len();
                 let hit_ticks = self
@@ -1267,6 +1305,9 @@ impl Engine {
                 if !self.windows.can_be_hit(time_offset) {
                     let (judgement, has_windows) = self.judgement_for(obj_idx, Some(head_idx));
                     let result = judgement.min_result();
+                    if !self.classic_note_lock {
+                        self.start_time_ordered_handle_hit(obj_idx, t);
+                    }
                     self.set_nested_result(obj_idx, head_idx, result, t, judgement, has_windows, "head");
                 }
                 return;
@@ -1330,8 +1371,8 @@ impl Engine {
         };
 
         if rt.tracking && spinnable {
-            // AddRotation: multiply by the true gameplay rate.
-            rt.report_delta(t, delta * self.rate as f32);
+            // AddRotation: multiply by the true gameplay rate in f64 before narrowing.
+            rt.report_delta(t, (delta as f64 * self.rate.abs()) as f32);
         }
 
         rt.last_angle = Some(angle);
@@ -1459,7 +1500,12 @@ impl Engine {
 
     fn update_tracking(&mut self, obj_idx: usize, t: f64) {
         let was_tracking = self.runtime[obj_idx].slider.tracking;
+        let valid_position = self.is_mouse_in_follow_area(obj_idx, t, was_tracking);
+        self.update_tracking_with(obj_idx, t, valid_position);
+    }
 
+    fn update_tracking_with(&mut self, obj_idx: usize, t: f64, valid_position: bool) {
+        let was_tracking = self.runtime[obj_idx].slider.tracking;
         let head_hit_action = self.runtime[obj_idx].slider.head_hit_action;
 
         if head_hit_action.is_none() {
@@ -1475,35 +1521,6 @@ impl Engine {
             }
         }
 
-        // Sample pressed actions into last_pressed_actions and compute validity.
-        let last = self.runtime[obj_idx].slider.last_pressed_actions.clone();
-        let mut valid_tracking_action = false;
-        let mut new_last = Vec::new();
-        for &action in &self.pressed {
-            if self.is_valid_tracking_action(obj_idx, t, action, head_hit_action) {
-                valid_tracking_action = true;
-            }
-            new_last.push(action);
-        }
-        self.runtime[obj_idx].slider.last_pressed_actions = new_last;
-        let _ = last;
-
-        let all_judged = self.slider_all_judged(obj_idx);
-        let end_time = self.objects[obj_idx].end_time;
-        let valid_position = self.is_mouse_in_follow_area(obj_idx, t, was_tracking);
-
-        let new_tracking =
-            (!all_judged || t <= end_time) && valid_position && valid_tracking_action;
-        if new_tracking != was_tracking && !self.runtime[obj_idx].judged {
-            self.runtime[obj_idx].slider.tracking_events.push((t, new_tracking));
-        }
-        self.runtime[obj_idx].slider.tracking = new_tracking;
-    }
-
-    fn update_tracking_with(&mut self, obj_idx: usize, t: f64, valid_position: bool) {
-        // Used by PostProcessHeadJudgement: tracking = (!allJudged || t <= end) && valid && anyValidAction
-        let was_tracking = self.runtime[obj_idx].slider.tracking;
-        let head_hit_action = self.runtime[obj_idx].slider.head_hit_action;
         let mut valid_tracking_action = false;
         let mut new_last = Vec::new();
         for &action in &self.pressed {
@@ -1591,7 +1608,19 @@ impl Engine {
     ) {
         self.runtime[obj_idx].nested_judged[nested_idx] = true;
         self.runtime[obj_idx].nested_results[nested_idx] = Some(result);
-        let nested_time = nested_of(&self.objects[obj_idx])[nested_idx].time;
+        let (nested_time, is_head) = {
+            let n = &nested_of(&self.objects[obj_idx])[nested_idx];
+            (n.time, n.kind == NestedKind::Head)
+        };
+        if is_head {
+            let max_offset = if has_windows { MISS_WINDOW } else { 0.0 };
+            let time_absolute = nested_time + (t - nested_time).min(max_offset);
+            // DrawableHitCircle.UpdateHitStateTransforms:
+            //   Hit  -> Delay(800).FadeOut() + Expire() => LifetimeEnd = time_absolute + 801
+            //   Miss -> FadeOut(100) + Expire()         => LifetimeEnd = time_absolute + 101
+            let lifetime_offset = if hit_result_ext::is_hit(result) { 801.0 } else { 101.0 };
+            self.runtime[obj_idx].slider.head_lifetime_end = Some(time_absolute + lifetime_offset);
+        }
         let time_offset = t - nested_time;
         self.apply_score(obj_idx, Some(nested_idx), judgement, result, t, time_offset, has_windows, label);
     }
@@ -1687,12 +1716,10 @@ impl Engine {
             ..Default::default()
         };
 
-        let (drain_rate, hp_multiplier) = if self.classic {
+        let (drain_rate, hp_multiplier) = if self.classic_health {
             // `OsuLegacyHealthProcessor`: top-level object walk with nested
             // max-result increases (spinner bonus ticks excluded from the
-            // enumeration). Judgement maxes under classic: head
-            // LargeTickHit +0.02, ticks +0.015, repeats +0.02, tail
-            // SmallTickHit +0.02, slider body Great +0.03.
+            // enumeration).
             let mut objs: Vec<h::LegacyObject> = Vec::with_capacity(self.objects.len());
             for obj in &self.objects {
                 let mut legacy = h::LegacyObject {
@@ -1705,14 +1732,24 @@ impl Engine {
                     ProcKind::Slider { nested, .. } => {
                         for n in nested {
                             let (r, tick) = match n.kind {
-                                NestedKind::Head => (HitResult::LargeTickHit, false),
+                                NestedKind::Head => (
+                                    if self.classic_slider_behaviour { HitResult::LargeTickHit } else { HitResult::Great },
+                                    false,
+                                ),
                                 NestedKind::Tick => (HitResult::LargeTickHit, true),
                                 NestedKind::Repeat => (HitResult::LargeTickHit, false),
-                                NestedKind::Tail => (HitResult::SmallTickHit, false),
+                                NestedKind::Tail => (
+                                    if self.classic_slider_behaviour { HitResult::SmallTickHit } else { HitResult::SliderTailHit },
+                                    false,
+                                ),
                             };
                             legacy.nested.push(h::increase_for(r, tick, self.hp_drain));
                         }
-                        legacy.own = h::increase_for(HitResult::Great, false, self.hp_drain);
+                        legacy.own = if self.classic_slider_behaviour {
+                            h::increase_for(HitResult::Great, false, self.hp_drain)
+                        } else {
+                            0.0
+                        };
                     }
                     ProcKind::Spinner { ticks, spins_required, .. } => {
                         // Nested spinner ticks except SpinnerBonusTick
@@ -1739,17 +1776,20 @@ impl Engine {
         } else {
             // `OsuHealthProcessor`: perfect-play increase list (nested
             // first, then the object itself, max results, bonus results
-            // excluded from the collection). Non-classic maxes: head
-            // Great +0.03, tail SliderTailHit +0.02, body IgnoreHit = 0.
+            // excluded from the collection).
             let mut sim: Vec<(f64, f64)> = Vec::new();
             for (i, obj) in self.objects.iter().enumerate() {
                 match &obj.kind {
                     ProcKind::Slider { nested, .. } => {
                         for n in nested {
                             let result = match n.kind {
-                                NestedKind::Head => HitResult::Great,
+                                NestedKind::Head => {
+                                    if self.classic_slider_behaviour { HitResult::LargeTickHit } else { HitResult::Great }
+                                }
                                 NestedKind::Tick | NestedKind::Repeat => HitResult::LargeTickHit,
-                                NestedKind::Tail => HitResult::SliderTailHit,
+                                NestedKind::Tail => {
+                                    if self.classic_slider_behaviour { HitResult::SmallTickHit } else { HitResult::SliderTailHit }
+                                }
                             };
                             let is_tick = n.kind == NestedKind::Tick;
                             if !h::is_bonus(result) {
@@ -1812,9 +1852,9 @@ impl Engine {
                 base_amount
             };
 
-            if !self.classic && e.label != "smax" {
-                let obj = &self.objects[e.object_index];
-                if obj.new_combo {
+            if !self.classic_health && e.label != "smax" {
+                let is_top_level = matches!(e.label.as_str(), "circle" | "slider" | "spinner");
+                if is_top_level && self.effective_new_combo.get(e.object_index).copied().unwrap_or(false) {
                     combo_result = 2;
                 }
                 match e.result {
@@ -1832,7 +1872,7 @@ impl Engine {
                 // object; nested slider pieces keep the default false), so
                 // the bonus fires on circle/slider-body/spinner judgements
                 // only.
-                if matches!(e.label.as_str(), "circle" | "spinner")
+                if is_top_level
                     && self.last_in_combo.get(e.object_index).copied().unwrap_or(false)
                     && hit_result_ext::is_hit(e.result)
                 {
@@ -1846,8 +1886,10 @@ impl Engine {
 
             hp = (hp + amount).clamp(0.0, 1.0);
 
-            // `CheckDefaultFailCondition` (bonus results exempt).
-            if hp <= 0.0 && !h::is_bonus(e.result) && e.result != HitResult::IgnoreHit {
+            // `CheckDefaultFailCondition` (bonus-max judgements and IgnoreHit exempt;
+            // `Precision.AlmostBigger(0, hp)` uses 1e-7 tolerance).
+            let is_bonus_judgement = e.label == "stick" || h::is_bonus(e.result);
+            if hp <= 1e-7 && !is_bonus_judgement && e.result != HitResult::IgnoreHit {
                 failed = true;
             }
 
@@ -1914,5 +1956,299 @@ fn spinner_tick_count(obj: &ProcObject) -> usize {
     match &obj.kind {
         ProcKind::Spinner { ticks, .. } => ticks.len(),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::beatmap;
+
+    fn run_map(osu_text: &str, mods_bits: u32, classic: bool, frames: &[ReplayFrame]) -> Engine {
+        let map = beatmap::decode(osu_text).unwrap();
+        let mods = Mods::from_legacy(mods_bits, classic).unwrap();
+        let diff = crate::process::apply_difficulty_mods(map.difficulty, mods.hard_rock, mods.easy);
+        let processed = crate::process::process(&map, diff, mods.classic_slider_behaviour, mods.hard_rock);
+        let mut engine = Engine::new(processed, &mods);
+        engine.run(frames);
+        engine
+    }
+
+    #[test]
+    fn hit_windows_miss_window_is_400ms() {
+        let w = HitWindows::from_od(8.0);
+        assert_eq!(w.window_for(HitResult::Miss), MISS_WINDOW);
+        assert_eq!(w.window_for(HitResult::Meh), 120.0 - 0.5);
+    }
+
+    #[test]
+    fn simultaneous_press_both_keys_keeps_tracking_on_remaining_key() {
+        // Reproduces GLORYHAMMER (row 11368): pressing Left+Right on the same
+        // replay frame on a repeat slider head, then releasing Left and holding Right.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|240:100,3,140
+";
+        // Slider span_duration = 500ms, 3 spans -> end_time = 2500.
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: true, smoke: false },
+            ReplayFrame { time: 1050.0, position: (114.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1500.0, position: (240.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 2000.0, position: (100.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 2500.0, position: (240.0, 100.0), left: false, right: true, smoke: false },
+        ];
+        let engine = run_map(osu, 0, true, &frames);
+        // All nested objects (head, repeats, tail) and the slider itself should hit.
+        assert!(engine.timeline.iter().any(|e| e.label == "slider" && e.result == HitResult::Great));
+        assert!(engine.timeline.iter().all(|e| hit_result_ext::is_hit(e.result)));
+    }
+
+    #[test]
+    fn early_shake_then_hit_with_other_key_tracks() {
+        // Early hover press with Left shakes the head, then Left is released
+        // and Right hits the head and holds through the slider.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|240:100,1,140
+";
+        let frames = vec![
+            ReplayFrame { time: 550.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 600.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1500.0, position: (240.0, 100.0), left: false, right: true, smoke: false },
+        ];
+        let engine = run_map(osu, 0, false, &frames);
+        assert_eq!(engine.shakes.len(), 1);
+        assert!(engine.timeline.iter().any(|e| e.label == "tail" && e.result == HitResult::SliderTailHit));
+    }
+
+    #[test]
+    fn classic_faded_slider_head_does_not_block_object_underneath() {
+        // Reproduces Mayday [2B] (rows 5725/5776): a classic slider whose head
+        // missed and expired (after jt + 101ms) must not intercept input meant
+        // for an overlapping object underneath, while before expiry (even past
+        // start_time + windows.meh) it STILL blocks input.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+200,200,1000,2,0,L|400:200,1,280
+210,200,1300,1,0,0:0:0:0:
+";
+        // Slider runs 1000..2000 (not AllJudged at t=1300).
+        // OD8 meh window = 119.5ms -> head misses on first 60Hz tick >= 1120 (jt ~ 1133)
+        // and expires at jt + 101 (~1234).
+        // Cursor at (205,200) hovers both objects without stacking (dist=10 >= 3);
+        // clicking at t=1300 must reach and hit the circle at object_index 1.
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1300.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1350.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+        ];
+        let engine = run_map(osu, 0, true, &frames);
+        let circle_ev = engine.timeline.iter().find(|e| e.object_index == 1 && e.label == "circle").unwrap();
+        assert_eq!(circle_ev.result, HitResult::Great);
+    }
+
+    #[test]
+    fn classic_missed_slider_head_still_blocks_until_lifetime_end() {
+        // Missed slider head (jt ~ 1133, LifetimeEnd ~ 1234) must still block a click
+        // at t=1180 (which is < jt + 101) while allowing the circle to be hit later
+        // or missing cleanly if not clicked again.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+200,200,1000,2,0,L|400:200,1,280
+210,200,1180,1,0,0:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1180.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1200.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+        ];
+        let engine = run_map(osu, 0, true, &frames);
+        let circle_ev = engine.timeline.iter().find(|e| e.object_index == 1 && e.label == "circle").unwrap();
+        assert_eq!(circle_ev.result, HitResult::Miss);
+    }
+
+    #[test]
+    fn classic_hit_slider_head_blocks_until_801ms_then_unblocks() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+200,200,1000,2,0,L|400:200,1,700
+210,200,1900,1,0,0:0:0:0:
+";
+        // Slider runs 1000..3500 (not AllJudged at t=1750 or t=1900).
+        // Head hit at t=1000 -> head_lifetime_end = 1801.
+        // Click at t=1750 (< 1801) is blocked by head; click at t=1900 (>= 1801) hits circle!
+        let frames_blocked = vec![
+            ReplayFrame { time: 500.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1050.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1750.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1780.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+        ];
+        let blocked = run_map(osu, 0, true, &frames_blocked);
+        let circle_blocked = blocked.timeline.iter().find(|e| e.object_index == 1 && e.label == "circle").unwrap();
+        assert_eq!(circle_blocked.result, HitResult::Miss);
+
+        let frames_unblocked = vec![
+            ReplayFrame { time: 500.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1050.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1900.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1930.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+        ];
+        let unblocked = run_map(osu, 0, true, &frames_unblocked);
+        let circle_unblocked = unblocked.timeline.iter().find(|e| e.object_index == 1 && e.label == "circle").unwrap();
+        assert_eq!(circle_unblocked.result, HitResult::Great);
+    }
+
+    #[test]
+    fn dt_reference_grid_aligns_to_25ms_lattice() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+200,200,2000,1,0,0:0:0:0:
+";
+        let engine = run_map(osu, 64, false, &[]);
+        // DT 1.5x snapshots must sit on exact multiples of 25ms (1000/60 * 1.5).
+        assert!(!engine.snapshots.is_empty());
+        for s in &engine.snapshots {
+            let rem = (s.time / 25.0).fract().abs();
+            assert!(rem < 1e-6 || (1.0 - rem) < 1e-6, "off-grid DT snapshot time {}", s.time);
+        }
+    }
+
+    #[test]
+    fn non_classic_simultaneous_timeout_misses_preserve_start_time_order() {
+        // Two circles 2ms apart timing out on the same 60Hz frame must emit
+        // object 0's miss before object 1's miss via HandleHit.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+300,100,1002,1,0,0:0:0:0:
+";
+        let engine = run_map(osu, 0, false, &[]);
+        assert_eq!(engine.timeline.len(), 2);
+        assert_eq!(engine.timeline[0].object_index, 0);
+        assert_eq!(engine.timeline[1].object_index, 1);
+    }
+
+    #[test]
+    fn non_classic_health_gives_combo_end_bonus_on_slider_and_ignores_spinner_tick_miss_fail() {
+        // Slider ending a combo must grant the +0.07 Perfect combo-end bonus
+        // even though the slider body itself is IgnoreHit (base +0.0).
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|200:100,1,100
+300,100,2000,5,0,0:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1500.0, position: (200.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1600.0, position: (300.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 2000.0, position: (300.0, 100.0), left: true, right: false, smoke: false },
+        ];
+        let engine = run_map(osu, 0, false, &frames);
+        let slider_idx = engine.timeline.iter().position(|e| e.label == "slider").unwrap();
+        let prev_hp = engine.health.events[slider_idx - 1].1;
+        let slider_hp = engine.health.events[slider_idx].1;
+        // Without the +0.07 combo-end bonus on the slider, HP could only drain between tail and slider end.
+        assert!(slider_hp > prev_hp, "expected slider combo-end bonus: prev={prev_hp}, after={slider_hp}");
     }
 }

@@ -118,7 +118,7 @@ pub fn compute_drain_rate(
     let mut breaks: Vec<(f64, f64)> = breaks.to_vec();
     breaks.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
 
-    let mut adjustment: i64 = 1;
+    let mut adjustment: i32 = 1;
     let mut result = 1.0f64;
 
     while adjustment > 0 {
@@ -152,7 +152,7 @@ pub fn compute_drain_rate(
             break;
         }
 
-        adjustment = adjustment.saturating_mul(2);
+        adjustment = adjustment.wrapping_mul(2);
         result += 1.0 / adjustment as f64 * (lowest_health - target_minimum).signum();
     }
 
@@ -309,4 +309,19 @@ pub fn health_at(info: &HealthInfo, t: f64) -> f64 {
         (e.1, e.0)
     };
     (hp - info.drain_rate * drain_span(info, last_t, t)).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_drain_rate_terminates_on_non_converging_map() {
+        // Two hit objects at the exact same timestamp: lowest_health stays 1.0
+        // regardless of drain rate while target_minimum is 0.9 at HP=5.
+        // Matches `DrainingHealthProcessor.ComputeDrainRate` 32-bit int overflow termination.
+        let increases = vec![(1000.0, 0.03), (1000.0, 0.03)];
+        let rate = compute_drain_rate(&increases, 1000.0, &[], target_minimum_health(5.0));
+        assert!(rate.is_finite());
+    }
 }
