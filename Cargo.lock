@@ -36,7 +36,7 @@ dependencies = [
 [[package]]
 name = "osu-parse"
 version = "0.2.8"
-source = "git+https://github.com/Ohdmire/osu-parse.git#23df3eff91ebe9856d3420a193ccbe66d509eef0"
+source = "git+https://github.com/Ohdmire/osu-parse.git#69e21a0abce01f63f54b2e2b1103086b0daf39e1"
 dependencies = [
  "lzma-rs",
 ]

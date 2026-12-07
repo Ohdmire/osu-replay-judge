@@ -11,6 +11,7 @@
 
 pub use osu_parse::{beatmap, mods, path, process, replay, vec2};
 
+pub mod auto;
 pub mod engine;
 pub mod health;
 pub mod score;

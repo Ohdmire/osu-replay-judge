@@ -13,6 +13,7 @@ const SIXTY_FRAME_TIME: f64 = 1000.0 / 60.0;
 const ALLOWED_IMPORTANT_TIME_SPAN: f64 = SIXTY_FRAME_TIME * 1.2;
 const FOLLOW_AREA: f32 = 2.4;
 const OBJECT_RADIUS_CENTER: (f32, f32) = (256.0, 192.0);
+const RELAX_LENIENCY: f64 = 12.0;
 
 #[derive(Clone, Copy)]
 pub struct HitWindows {
@@ -156,6 +157,14 @@ struct SliderRuntime {
     head_expired: bool,
 }
 
+#[derive(Default)]
+struct RelaxRuntime {
+    is_down_state: bool,
+    was_left: bool,
+    last_process_time: f64,
+    last_state_change_time: f64,
+}
+
 struct SpinnerRuntime {
     judged: bool,
     result: Option<HitResult>,
@@ -248,15 +257,24 @@ struct ObjectRuntime {
 pub struct Engine {
     objects: Vec<ProcObject>,
     windows: HitWindows,
+    od: f64,
     classic_note_lock: bool,
     classic_slider_behaviour: bool,
     classic_health: bool,
+    spun_out: bool,
+    relax: bool,
+    relax_perfect_timing: bool,
+    is_legacy_replay: bool,
+    autopilot: bool,
+    autoplay: bool,
     rate: f64,
     /// Beatmap HP drain rate (`Difficulty.HPDrainRate`, modded) - drives
     /// the miss-amount table and the drain-rate solver target.
     hp_drain: f64,
     /// `[Events]` break periods (`DrainingHealthProcessor` no-drain input).
     breaks: Vec<(f64, f64)>,
+    /// Kiai sections as `(start_ms, end_ms)` intervals from beatmap timing points.
+    kiai_ranges: Vec<(f64, f64)>,
     /// Effective `NewCombo` per object (`OsuBeatmapProcessor.PreProcess`:
     /// non-spinner objects that declare `new_combo`, are first, or follow a spinner).
     effective_new_combo: Vec<bool>,
@@ -270,6 +288,10 @@ pub struct Engine {
 
     cursor: Vec2,
     pressed: Vec<Action>,
+    prev_tick_time: Option<f64>,
+    relax_state: RelaxRuntime,
+    autopilot_frames: Vec<ReplayFrame>,
+    autopilot_frame: isize,
 
     update_order: Vec<usize>,
     input_order: Vec<usize>,
@@ -416,21 +438,39 @@ impl Engine {
             }
         }
 
+        let autopilot_frames = if mods.autopilot {
+            crate::auto::generate_from_objects(&beatmap.objects, beatmap.difficulty.od as f64, mods.rate, false)
+        } else {
+            Vec::new()
+        };
+
         Engine {
             objects: beatmap.objects,
             windows,
+            od: beatmap.difficulty.od as f64,
             classic_note_lock: mods.classic_note_lock,
             classic_slider_behaviour: mods.classic_slider_behaviour,
             classic_health: mods.classic_health,
+            spun_out: mods.spun_out,
+            relax: mods.relax,
+            relax_perfect_timing: mods.relax_perfect_timing,
+            is_legacy_replay: mods.classic,
+            autopilot: mods.autopilot,
+            autoplay: mods.autoplay,
             rate: mods.rate,
             hp_drain: beatmap.difficulty.hp as f64,
             breaks: beatmap.breaks,
+            kiai_ranges: beatmap.kiai_ranges,
             effective_new_combo,
             last_in_combo,
             score: ScoreProcessor::new(mods.score_multiplier_v2()),
             runtime,
             cursor: Vec2::new(256.0, 192.0),
             pressed: Vec::new(),
+            prev_tick_time: None,
+            relax_state: RelaxRuntime::default(),
+            autopilot_frames,
+            autopilot_frame: -1,
             update_order,
             input_order,
             timeline: Vec::new(),
@@ -443,6 +483,14 @@ impl Engine {
 
     pub fn objects(&self) -> &[ProcObject] {
         &self.objects
+    }
+
+    pub fn breaks(&self) -> &[(f64, f64)] {
+        &self.breaks
+    }
+
+    pub fn kiai_ranges(&self) -> &[(f64, f64)] {
+        &self.kiai_ranges
     }
 
     /// The OD hit windows (great/ok/meh, ms) used for this run.
@@ -549,6 +597,14 @@ impl Engine {
     pub fn run(&mut self, frames: &[ReplayFrame]) {
         self.simulate_autoplay();
 
+        let generated_auto;
+        let frames = if self.autoplay && frames.is_empty() {
+            generated_auto = crate::auto::generate_from_objects(&self.objects, self.od, self.rate, false);
+            &generated_auto[..]
+        } else {
+            frames
+        };
+
         let first_start = self.objects.first().map(|o| o.start_time).unwrap_or(0.0);
         let first_preempt = self.objects.first().map(|o| o.time_preempt).unwrap_or(1200.0);
         let gameplay_start = first_start - first_preempt.max(2000.0);
@@ -580,6 +636,7 @@ impl Engine {
         let grid_start = (gameplay_start / frame_step).ceil() * frame_step;
         let mut reference = grid_start;
         let mut manual = grid_start;
+        self.prev_tick_time = Some(grid_start);
         let mut next_frame = 0usize;
         let mut ticks: u64 = 0;
 
@@ -628,10 +685,19 @@ impl Engine {
 
             // Visual snapshot at the end of the game frame (the state the
             // draw would present).
-            let cursor = interpolate_cursor(frames, next_frame, reference);
-            let (left, right, smoke) = match frames.get(next_frame.saturating_sub(1)) {
-                Some(f) if next_frame > 0 => (f.left, f.right, f.smoke),
-                _ => (false, false, false),
+            let cursor = if self.autopilot {
+                self.cursor
+            } else {
+                interpolate_cursor(frames, next_frame, reference)
+            };
+            let (left, right, smoke) = if self.relax && self.is_legacy_replay {
+                let smoke = frames.get(next_frame.saturating_sub(1)).is_some_and(|f| next_frame > 0 && f.smoke);
+                (self.pressed.contains(&Action::Left), self.pressed.contains(&Action::Right), smoke)
+            } else {
+                match frames.get(next_frame.saturating_sub(1)) {
+                    Some(f) if next_frame > 0 => (f.left, f.right, f.smoke),
+                    _ => (false, false, false),
+                }
             };
 
             let mut sliders = Vec::new();
@@ -731,21 +797,35 @@ impl Engine {
     }
 
     fn tick(&mut self, t: f64, cursor: Vec2, new_pressed: Option<Vec<Action>>) {
+        // In osu!lazer, `OsuFramedReplayInputHandler` applies `MousePositionAbsoluteInput`
+        // directly to `OsuInputManager` (bypassing `AllowUserCursorMovement`) before
+        // `OnPressed`, and `OsuModAutopilot.Update` then overrides the cursor in
+        // `Playfield.Update()` before object updates.
         self.cursor = cursor;
 
         if let Some(new_pressed) = new_pressed {
-            // Release unpressed actions first, then apply each newly pressed
-            // action one by one in action order (left before right) so
-            // simultaneous presses expose only the active key to `OnPressed`
-            // handlers (`ReplayState<OsuAction>.Apply`).
-            self.pressed.retain(|a| new_pressed.contains(a));
+            if !(self.relax && self.is_legacy_replay) {
+                // Release unpressed actions first, then apply each newly pressed
+                // action one by one in action order (left before right) so
+                // simultaneous presses expose only the active key to `OnPressed`
+                // handlers (`ReplayState<OsuAction>.Apply`).
+                self.pressed.retain(|a| new_pressed.contains(a));
 
-            for action in [Action::Left, Action::Right] {
-                if new_pressed.contains(&action) && !self.pressed.contains(&action) {
-                    self.pressed.push(action);
-                    self.dispatch_press(t, action);
+                for action in [Action::Left, Action::Right] {
+                    if new_pressed.contains(&action) && !self.pressed.contains(&action) {
+                        self.pressed.push(action);
+                        self.dispatch_press(t, action);
+                    }
                 }
             }
+        }
+
+        // Playfield.Update() runs after OsuInputManager and before HitObjectContainer children.
+        if self.autopilot {
+            self.update_autopilot(t);
+        }
+        if self.relax && self.is_legacy_replay {
+            self.update_relax(t);
         }
 
         let order = self.update_order.clone();
@@ -760,6 +840,8 @@ impl Engine {
                 ProcKind::Spinner { .. } => self.spinner_update(obj_idx, t),
             }
         }
+
+        self.prev_tick_time = Some(t);
     }
 
     // ------------------------------------------------------------------
@@ -1075,7 +1157,12 @@ impl Engine {
             }
         }
 
-        if (start_time - time).abs() < MISS_WINDOW {
+        let hittable_range = if self.autopilot {
+            MISS_WINDOW - 200.0
+        } else {
+            MISS_WINDOW
+        };
+        if (start_time - time).abs() < hittable_range {
             ClickAction::Hit
         } else {
             ClickAction::Shake
@@ -1350,32 +1437,55 @@ impl Engine {
 
         // DrawableSpinner.Update: set tracker state.
         let spinnable = start <= t && t < end;
-        let any_pressed = self.pressed.contains(&Action::Left) || self.pressed.contains(&Action::Right);
-        rt.tracking = spinnable && !rt.judged && any_pressed;
 
-        // RotationTracker.Update.
-        let angle = -((self.cursor.x - OBJECT_RADIUS_CENTER.0).atan2(self.cursor.y - OBJECT_RADIUS_CENTER.1))
-            .to_degrees();
-        let delta = match rt.last_angle {
-            Some(last) => {
-                let mut d = angle - last;
-                if d > 180.0 {
-                    d -= 360.0;
-                }
-                if d < -180.0 {
-                    d += 360.0;
-                }
-                d
+        if self.spun_out {
+            // OsuModSpunOut: HandleUserInput = false; automatic constant spin
+            // at 1.01 * SpinsRequired / Duration (un-scaled by Clock.Rate).
+            rt.tracking = spinnable;
+            let duration = end - start;
+            if rt.tracking && self.rate.abs() > 1e-7 && duration > 0.0 {
+                let spins_required = match &self.objects[obj_idx].kind {
+                    ProcKind::Spinner { spins_required, .. } => *spins_required,
+                    _ => 0,
+                };
+                let elapsed_frame_time = self.prev_tick_time.map(|p| t - p).unwrap_or(0.0);
+                let rate_independent_elapsed_time = elapsed_frame_time / self.rate;
+                let rotation_speed = (1.01 * spins_required as f64 / duration) as f32;
+                let raw_delta = ((rate_independent_elapsed_time as f32)
+                    * rotation_speed
+                    * std::f32::consts::PI
+                    * 2.0)
+                    .to_degrees();
+                rt.report_delta(t, (raw_delta as f64 * self.rate.abs()) as f32);
             }
-            None => 0.0,
-        };
+        } else {
+            let any_pressed = self.pressed.contains(&Action::Left) || self.pressed.contains(&Action::Right);
+            rt.tracking = spinnable && !rt.judged && any_pressed;
 
-        if rt.tracking && spinnable {
-            // AddRotation: multiply by the true gameplay rate in f64 before narrowing.
-            rt.report_delta(t, (delta as f64 * self.rate.abs()) as f32);
+            // RotationTracker.Update.
+            let angle = -((self.cursor.x - OBJECT_RADIUS_CENTER.0).atan2(self.cursor.y - OBJECT_RADIUS_CENTER.1))
+                .to_degrees();
+            let delta = match rt.last_angle {
+                Some(last) => {
+                    let mut d = angle - last;
+                    if d > 180.0 {
+                        d -= 360.0;
+                    }
+                    if d < -180.0 {
+                        d += 360.0;
+                    }
+                    d
+                }
+                None => 0.0,
+            };
+
+            if rt.tracking && spinnable {
+                // AddRotation: multiply by the true gameplay rate in f64 before narrowing.
+                rt.report_delta(t, (delta as f64 * self.rate.abs()) as f32);
+            }
+
+            rt.last_angle = Some(angle);
         }
-
-        rt.last_angle = Some(angle);
 
         // `SpinnerRotationTracker.Update` (end of Update): the displayed
         // angle damps toward the raw accumulated rotation with base 0.99
@@ -1569,6 +1679,140 @@ impl Engine {
 
         let mouse_position_in_slider = self.cursor - obj.stacked_position();
         (mouse_position_in_slider - path_progress_pos).length_squared() <= radius * radius
+    }
+
+    // ------------------------------------------------------------------
+    // Automation mods (Relax / Autopilot)
+    // ------------------------------------------------------------------
+
+    /// Port of `OsuModRelax.Update(Playfield)` for legacy replays without embedded presses.
+    fn update_relax(&mut self, t: f64) {
+        let mut requires_hold = false;
+        let mut requires_hit = false;
+
+        let alive = self.alive_top_level(t);
+        for obj_idx in alive {
+            let obj = &self.objects[obj_idx];
+            if t < obj.start_time - RELAX_LENIENCY {
+                break;
+            }
+
+            let is_hit = self.runtime[obj_idx].result.is_some_and(hit_result_ext::is_hit);
+            let has_ended = !obj.is_circle() && t > obj.end_time;
+            if is_hit || has_ended {
+                continue;
+            }
+
+            match &obj.kind {
+                ProcKind::Circle => {
+                    if self.relax_handle_hit_circle(obj_idx, false, t) {
+                        requires_hit = true;
+                    }
+                }
+                ProcKind::Slider { .. } => {
+                    let head_hit = head_index_of(obj)
+                        .and_then(|hi| self.runtime[obj_idx].nested_results[hi])
+                        .is_some_and(hit_result_ext::is_hit);
+                    if !head_hit && self.relax_handle_hit_circle(obj_idx, true, t) {
+                        requires_hit = true;
+                    }
+                    let tracking = self.runtime[obj_idx].slider.tracking;
+                    requires_hold |= self.relax_perfect_timing
+                        || self.is_mouse_in_follow_area(obj_idx, t, tracking);
+                }
+                ProcKind::Spinner { spins_required, .. } => {
+                    requires_hold |= *spins_required > 0;
+                }
+            }
+        }
+
+        if requires_hit {
+            self.relax_change_state(false, t);
+            self.relax_change_state(true, t);
+        }
+
+        if requires_hold {
+            self.relax_change_state(true, t);
+        } else if self.relax_state.is_down_state
+            && t - self.relax_state.last_state_change_time > crate::auto::KEY_UP_DELAY
+        {
+            self.relax_change_state(false, t);
+        }
+
+        self.relax_state.last_process_time = t;
+    }
+
+    fn relax_handle_hit_circle(&self, obj_idx: usize, is_head: bool, t: f64) -> bool {
+        let start = if is_head {
+            head_start(&self.objects[obj_idx])
+        } else {
+            self.objects[obj_idx].start_time
+        };
+        if self.relax_perfect_timing {
+            self.relax_state.last_process_time < start && t >= start
+        } else {
+            let obj = &self.objects[obj_idx];
+            if is_head && self.runtime[obj_idx].slider.head_expired {
+                return false;
+            }
+            let hovered = Vec2::distance(self.cursor, obj.stacked_position()) <= obj.radius;
+            hovered && self.windows.can_be_hit(t - start)
+        }
+    }
+
+    fn relax_change_state(&mut self, down: bool, t: f64) {
+        if self.relax_state.is_down_state == down {
+            return;
+        }
+        self.relax_state.is_down_state = down;
+        self.relax_state.last_state_change_time = t;
+
+        if down {
+            let action = if self.relax_state.was_left {
+                Action::Left
+            } else {
+                Action::Right
+            };
+            self.relax_state.was_left = !self.relax_state.was_left;
+            if !self.pressed.contains(&action) {
+                self.pressed.push(action);
+            }
+            self.dispatch_press(t, action);
+        } else {
+            // LegacyReplayPressHandler.HandleRelease
+            let action = if self.relax_state.was_left {
+                Action::Right
+            } else {
+                Action::Left
+            };
+            self.pressed.retain(|a| *a != action);
+        }
+    }
+
+    /// Port of `OsuModAutopilot.Update(Playfield)`.
+    fn update_autopilot(&mut self, t: f64) {
+        if self.autopilot_frames.is_empty() {
+            return;
+        }
+        let last_idx = self.autopilot_frames.len() as isize - 1;
+        if self.autopilot_frame >= last_idx {
+            return;
+        }
+
+        let next_idx = (self.autopilot_frame + 1) as usize;
+        let advance = if self.autopilot_frame < 0 {
+            true
+        } else {
+            let cur_idx = self.autopilot_frame as usize;
+            (self.autopilot_frames[next_idx].time - t).abs()
+                <= (self.autopilot_frames[cur_idx].time - t).abs()
+        };
+
+        if advance {
+            self.autopilot_frame += 1;
+            let pos = self.autopilot_frames[self.autopilot_frame as usize].position;
+            self.cursor = Vec2::new(pos.0, pos.1);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2250,5 +2494,139 @@ SliderTickRate:1
         let slider_hp = engine.health.events[slider_idx].1;
         // Without the +0.07 combo-end bonus on the slider, HP could only drain between tail and slider end.
         assert!(slider_hp > prev_hp, "expected slider combo-end bonus: prev={prev_hp}, after={slider_hp}");
+    }
+
+    #[test]
+    fn spun_out_auto_completes_spinner_with_no_bonus_ticks() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+256,192,1000,12,0,4000
+";
+        // No user frames at all — SpunOut must auto-complete as Great with SmallBonus ticks and zero LargeBonus ticks.
+        for mod_bits in [crate::mods::legacy_bits::SPUN_OUT, crate::mods::legacy_bits::SPUN_OUT | crate::mods::legacy_bits::DOUBLETIME] {
+            let engine = run_map(osu, mod_bits, false, &[]);
+            let spin = engine.timeline.iter().find(|e| e.label == "spinner").unwrap();
+            assert_eq!(spin.result, HitResult::Great);
+            assert!(engine.timeline.iter().any(|e| e.result == HitResult::SmallBonus));
+            assert!(engine.timeline.iter().all(|e| e.result != HitResult::LargeBonus));
+        }
+    }
+
+    #[test]
+    fn relax_legacy_auto_clicks_hovered_circle_with_leniency_and_holds_slider() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:9
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+200,200,2000,2,0,L|340:200,1,140
+";
+        // No button presses in frames — legacy RX automatically clicks & holds.
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1900.0, position: (200.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 2000.0, position: (200.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 2500.0, position: (340.0, 200.0), left: false, right: false, smoke: false },
+        ];
+        let engine = run_map(osu, crate::mods::legacy_bits::RELAX, true, &frames);
+        let circle = engine.timeline.iter().find(|e| e.object_index == 0 && e.label == "circle").unwrap();
+        assert_eq!(circle.result, HitResult::Great);
+        let slider = engine.timeline.iter().find(|e| e.object_index == 1 && e.label == "slider").unwrap();
+        assert_eq!(slider.result, HitResult::Great);
+        assert_eq!(engine.score.highest_combo, 3);
+    }
+
+    #[test]
+    fn autopilot_classic_uses_200ms_hittable_range_and_moves_cursor() {
+        // Reproduces TestSceneLegacyHitPolicy AP range check (200ms vs 400ms):
+        // early click at -250ms while hovered shakes instead of missing, clicking
+        // at t=1000 hits Great, and holding through a slider while the replay's
+        // next frame drifts to (0,0) still tracks because `OsuModAutopilot.Update`
+        // moves the cursor in Playfield.Update().
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+256,500,1000,1,0,0:0:0:0:
+200,200,2000,2,0,L|340:200,1,140
+";
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (256.0, 500.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 750.0, position: (256.0, 500.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 780.0, position: (256.0, 500.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (256.0, 500.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1040.0, position: (256.0, 500.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 2000.0, position: (200.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 2600.0, position: (0.0, 0.0), left: false, right: false, smoke: false },
+        ];
+        let engine = run_map(osu, crate::mods::legacy_bits::AUTOPILOT, true, &frames);
+        assert!(!engine.shakes.is_empty());
+        let c0 = engine.timeline.iter().find(|e| e.object_index == 0 && e.label == "circle").unwrap();
+        let slider = engine.timeline.iter().find(|e| e.object_index == 1 && e.label == "slider").unwrap();
+        assert_eq!(c0.result, HitResult::Great);
+        assert_eq!(slider.result, HitResult::Great);
+    }
+
+    #[test]
+    fn autoplay_generates_frames_and_achieves_perfect_combo() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,2000,1,0,0:0:0:0:
+200,200,2500,2,0,L|340:200,1,140
+256,192,3500,12,0,6500
+";
+        let engine = run_map(osu, crate::mods::legacy_bits::AUTO, false, &[]);
+        assert_eq!(engine.score.get_count(HitResult::Miss), 0);
+        let circle = engine.timeline.iter().find(|e| e.label == "circle").unwrap();
+        assert_eq!(circle.result, HitResult::Great);
+        let slider = engine.timeline.iter().find(|e| e.label == "slider").unwrap();
+        assert_eq!(slider.result, HitResult::IgnoreHit);
+        let spinner = engine.timeline.iter().find(|e| e.label == "spinner").unwrap();
+        assert_eq!(spinner.result, HitResult::Great);
     }
 }

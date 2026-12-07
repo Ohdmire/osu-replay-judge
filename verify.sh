@@ -94,12 +94,23 @@ with ThreadPoolExecutor(max_workers=8) as ex:
 print('rust timelines done')
 PYEOF
 
-echo "== [4/4] dotnet reference (single startup, whole batch) =="
-export PATH="$HOME/.dotnet:$PATH" DOTNET_CLI_TELEMETRY_OPTOUT=1
+echo "== [4/4] dotnet reference (daemon if running, else Release batch) =="
+export PATH="$PATH:$HOME/.dotnet" DOTNET_CLI_TELEMETRY_OPTOUT=1
 export OSU_JUDGE_BATCH="$PWD/verify_work/manifest.json"
-dotnet test "$OSU_REPO/osu.Game.Rulesets.Osu.Tests/osu.Game.Rulesets.Osu.Tests.csproj" \
-    -c Debug --nologo --filter 'FullyQualifiedName~TestSceneReplayJudgeHarness.RunBatch' \
-    -- "NUnit.TestAdapter.DisableAppDomain=true" 2>&1 | tail -5
+if python3 ./harness_daemon.py status >/dev/null 2>&1; then
+    python3 ./harness_daemon.py run "$OSU_JUDGE_BATCH"
+else
+    CSPROJ="$OSU_REPO/osu.Game.Rulesets.Osu.Tests/osu.Game.Rulesets.Osu.Tests.csproj"
+    HARNESS_CS="$OSU_REPO/osu.Game.Rulesets.Osu.Tests/TestSceneReplayJudgeHarness.cs"
+    RELEASE_DLL="$OSU_REPO/osu.Game.Rulesets.Osu.Tests/bin/Release/net10.0/osu.Game.Rulesets.Osu.Tests.dll"
+    NO_BUILD=()
+    if [ -f "$RELEASE_DLL" ] && [ "$RELEASE_DLL" -nt "$HARNESS_CS" ]; then
+        NO_BUILD=(--no-build)
+    fi
+    dotnet test "$CSPROJ" \
+        -c Release "${NO_BUILD[@]}" --nologo --filter 'FullyQualifiedName~TestSceneReplayJudgeHarness.RunBatch' \
+        -- "NUnit.TestAdapter.DisableAppDomain=true" 2>&1 | tail -5
+fi
 
 echo "== diff summary =="
 python3 - <<'PYEOF'
