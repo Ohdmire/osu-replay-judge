@@ -4,12 +4,12 @@
 [![Rust](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](Cargo.toml)
 [![Validation](https://img.shields.io/badge/harness%20validation-167%20cases%20%7C%20167%20result--exact-brightgreen.svg)](TESTING.md)
 
-用 Rust 独立实现的 osu!standard 模式回放判定模拟器，以 [osu!lazer](https://github.com/ppy/osu)（2025-08 master）为参照，逐事件复刻其判定语义。
+用 Rust 独立实现的 osu!standard 模式回放判定模拟器，以 [osu!lazer](https://github.com/ppy/osu)（`78282ec7ff`，2026-12）为参照，逐事件复刻其判定语义。
 
 给定一张 `.osu` 谱面和一个 `.osr` 回放，输出**每一时刻**的判定事件流：
 分数、combo、acc、unstable rate、HP 血量 —— 与游戏内观看该回放时的
-ScoreProcessor / HealthProcessor 状态一致。无任何 C# 运行时依赖，单回放
-0.04~1.2s（比无头驱动 C# 原版快 75~390 倍）。
+ScoreProcessor / HealthProcessor 状态一致。无任何 C# 运行时依赖，实测 167 组
+真实回放单线程批跑均值约 312ms/回放。
 
 ## 用法
 
@@ -126,29 +126,14 @@ crate [osu-parse](../osu-parse)（与 osu-replay-render / osu-storyboard-render
 
 ## 验证
 
-以真实 `DrawableOsuRuleset` 无头驱动的 C# 基准（位于本地 lazer 仓库的
-`TestSceneReplayJudgeHarness`）逐事件比对 7 个字段：
+以真实 `DrawableOsuRuleset` + `OsuScoreProcessor` 无头驱动的 C# 基准（位于本地 lazer 仓库的 `TestSceneReplayJudgeHarness`）逐事件对照：
 
-- **2026-12 全量源码深度审计与批量 C# 对照**（基于本机 `client.realm`
-  12,037 条 osu!std 回放提取，修复 `osu-replay-judge`、`osu-parse` 与
-  C# harness 初始时钟格点/catch-up 抽帧后）：
-  - **当前 lazer（119 组 `osr_ver >= 30000017` 元数据差集，共 204,290 事件）**：
-    **119/119 判定结果 / combo / 分数 / acc / UR 零差异**
-  - **stable / Classic（48 组覆盖全部 21 个 mod 组合，含 `Mayday [2B]` / DT /
-    HR / HD 等，共 79,573 事件）**：**48/48 判定结果 / combo / 分数 / acc /
-    UR 零差异**（仅极个别滑条 `end_time` 0.0001~0.0002ms 舍入或 `MaximumJudgementOffset=0`
-    的 `TimeAbsolute` vs 帧时间 `t` 日志口径差异）
-- **早期 37 组真实回放**（nomod/DT/HD/HR/FL、lazer+stable、2018-2026）：
-  **30 组逐字段全等**，6 组各 1-4 个 ±1 帧时刻差，1 组同毫秒连发
-  spinner 极端图（最终分/combo/计数仍全等）
-- **11631 对数据库导出真实配对**全量批跑（103ms/个）：2026 年分数与
-  存储统计吻合率 73%（+总分 57%），吻合率随游玩年份递减 = lazer 判定
-  规则本身的版本演化
-- 累计排查并修复 **22 个**判定与解析语义差异（含本轮 11 个单元测试 `osu-replay-judge`
-  与 75 个单元测试 `osu-parse`）
+- **单元测试**：`osu-replay-judge`（`cargo test`）**11/11 passed**，`osu-parse` **75/75 passed**。
+- **`client.realm`（12,037 条 osu!std 回放）筛查**（按需求忽略版本 `<= 30000016` 的早期 lazer 回放 7,424 条）：
+  - **当前 lazer（`osr_ver >= 30000017`，430 条）**：310 条与库内元数据直接全等、1 条 RX 不支持；其余 **119 条元数据差集全部跑 C# 对照（204,290 事件）→ 119/119 判定结果 / combo / 分数 / acc / UR 零差异**。
+  - **stable / Classic（`osr_ver < 30000000`，4,183 条）**：720 条元数据全等、7 条 SO 不支持；在 3,456 条元数据差集中按全部 21 个 mod 组合分层抽样 47 条 + 磁盘 `Blooming Lily DT` 共 **48 条跑 C# 对照（79,573 事件）→ 48/48 判定结果 / combo / 分数 / acc / UR 零差异**。
 
-详见 [TESTING.md](TESTING.md)（方法/测试集/结果/bug 日志/复现命令）与
-[COMPARISON.md](COMPARISON.md)（一致性详表 + 性能对比）。
+详见 [TESTING.md](TESTING.md)（测试方法、完整数据集与修复清单）与 [COMPARISON.md](COMPARISON.md)（167 组对照详表与耗时对比）。
 
 ## 致谢
 
