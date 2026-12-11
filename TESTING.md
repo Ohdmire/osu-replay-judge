@@ -8,8 +8,8 @@
 
 ### 1. 单元测试
 
-- `osu-replay-judge`：`cargo test`（11 个测试），覆盖判定窗口、同帧双键 tracking、经典滑条头生命周期、DT 25ms 参考网格对齐、非 classic 超时强 miss 顺序与血量/drain rate 边界。
-- `osu-parse`：`cargo test`（75 个测试），覆盖 `.osu`/`.osb`/`.osr` 解码、时间线与缓动求值、控制点排序继承以及新旧两版堆叠等后处理逻辑。
+- `osu-replay-judge`：`cargo test`（15 个测试），覆盖判定窗口、同帧双键 tracking、经典滑条头生命周期、DT 25ms 参考网格对齐、非 classic 超时强 miss 顺序、血量/drain rate 边界及 RX/AP/AT/SO。
+- `osu-parse`：`cargo test`（77 个测试），覆盖 `.osu`/`.osb`/`.osr` 解码、时间线与缓动求值、控制点排序继承以及新旧两版堆叠等后处理逻辑。
 
 ### 2. 本地 `client.realm` 批量筛查
 
@@ -55,8 +55,8 @@ OSU_JUDGE_BATCH=<manifest.json> HARNESS_SELF_CHECK=1 \
 
 ### 单元测试结果
 
-- `osu-replay-judge`：`cargo test` — **11 passed; 0 failed**
-- `osu-parse`：`cargo test` — **75 passed; 0 failed**
+- `osu-replay-judge`：`cargo test` — **15 passed; 0 failed**
+- `osu-parse`：`cargo test` — **77 passed; 0 failed**
 
 ---
 
@@ -77,6 +77,6 @@ OSU_JUDGE_BATCH=<manifest.json> HARNESS_SELF_CHECK=1 \
 
 ## 四、已知限制
 
-- Relax / Autopilot / Autoplay / Spun Out 回放显式报错（判定机制特殊）。
-- PP 不实现（按需求排除；HP 与失败状态已由 `health.rs` 实现）。
+- PP 不实现（由下游如 `rosu-pp` 承担；HP 与失败状态已由 `health.rs` 实现）。
+- Relax / Autopilot / Autoplay / Spun Out 已在后续提交（`fe76f50`）中补充支持，上述 167 组 C# 对照跑在常规 mod 集上。
 - 日志时间戳中 `MaximumJudgementOffset = 0` 的非玩家触发嵌套判定（例如 `tail` 与转盘 `stick`）：C# harness 输出被钳位到对象理论结束时间的 `Result.TimeAbsolute`，Rust timeline 输出触发判定的帧时间 `t`，两者差 2~6ms，不影响任何判定结果、combo、分数、acc 或 UR。
