@@ -121,6 +121,7 @@ fn main() {
     let n100 = score.get_count(HitResult::Ok);
     let n50 = score.get_count(HitResult::Meh);
     let nmiss = score.get_count(HitResult::Miss);
+    let stable_slider_breaks = engine.stable_slider_breaks();
 
     if json {
         println!("{{");
@@ -135,7 +136,7 @@ fn main() {
             Some(ur) => println!("  \"unstable_rate\": {},", ur),
             None => println!("  \"unstable_rate\": null,"),
         }
-        println!("  \"counts\": {{ \"300\": {}, \"100\": {}, \"50\": {}, \"miss\": {} }},", n300, n100, n50, nmiss);
+        println!("  \"counts\": {{ \"300\": {}, \"100\": {}, \"50\": {}, \"miss\": {}, \"stable_slider_breaks\": {} }},", n300, n100, n50, nmiss, stable_slider_breaks);
         println!("  \"replay_header\": {{ \"score\": {}, \"max_combo\": {}, \"300\": {}, \"100\": {}, \"50\": {}, \"miss\": {} }},",
             header_score, header_combo, h300, h100, h50, hmiss);
         println!("  \"events\": {}", score.hit_events.len());
@@ -153,7 +154,7 @@ fn main() {
             Some(ur) => println!("unstable rate: {:.4}", ur),
             None => println!("unstable rate: n/a"),
         }
-        println!("counts: 300={} 100={} 50={} miss={}", n300, n100, n50, nmiss);
+        println!("counts: 300={} 100={} 50={} miss={} stable_slider_breaks={}", n300, n100, n50, nmiss, stable_slider_breaks);
         println!();
         println!("--- replay header (stable record) ---");
         println!(

@@ -507,6 +507,34 @@ impl Engine {
             .unwrap_or(&[])
     }
 
+    /// Count of combo-breaking slider breaks in classic (stable) mode.
+    ///
+    /// Returns `0` when `classic_slider_behaviour` is `false` (lazer mode),
+    /// since this statistic tracks the classic/stable-specific behaviour where
+    /// breaking combo on a slider (`LargeTickMiss` on head, tick, or repeat)
+    /// settles the slider as `Ok`/`Meh` rather than `Miss` (as long as at
+    /// least one nested object is hit). Full slider `Miss`es and
+    /// non-combo-breaking tail drops (`SmallTickMiss`) are excluded.
+    pub fn stable_slider_breaks(&self) -> i32 {
+        if !self.classic_slider_behaviour {
+            return 0;
+        }
+        let mut breaks = 0i32;
+        for (obj_idx, obj) in self.objects.iter().enumerate() {
+            if !matches!(obj.kind, ProcKind::Slider { .. }) {
+                continue;
+            }
+            let rt = &self.runtime[obj_idx];
+            if rt.result == Some(HitResult::Miss) {
+                continue;
+            }
+            if rt.nested_results.iter().any(|r| *r == Some(HitResult::LargeTickMiss)) {
+                breaks += 1;
+            }
+        }
+        breaks
+    }
+
     // ------------------------------------------------------------------
     // Judgement definitions
     // ------------------------------------------------------------------
@@ -2628,5 +2656,87 @@ SliderTickRate:1
         assert_eq!(slider.result, HitResult::IgnoreHit);
         let spinner = engine.timeline.iter().find(|e| e.label == "spinner").unwrap();
         assert_eq!(spinner.result, HitResult::Great);
+    }
+
+    #[test]
+    fn stable_slider_breaks_counts_only_classic_combo_breaks() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|240:100,1,140
+";
+        // 1. Classic: miss head, catch tail -> body Ok, 1 LargeTickMiss -> 1 SB, 0 Miss.
+        let frames_head_sb = vec![
+            ReplayFrame { time: 500.0, position: (240.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1150.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1500.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
+        ];
+        let e1 = run_map(osu, 0, true, &frames_head_sb);
+        assert_eq!(e1.score.get_count(HitResult::Miss), 0);
+        assert_eq!(e1.stable_slider_breaks(), 1);
+
+        // 2. Classic: hit head, drop tail only -> body Ok, SmallTickMiss (no combo break) -> 0 SB, 0 Miss.
+        let frames_tail_drop = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1020.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+        ];
+        let e2 = run_map(osu, 0, true, &frames_tail_drop);
+        assert_eq!(e2.score.get_count(HitResult::Miss), 0);
+        assert_eq!(e2.score.get_count(HitResult::SmallTickMiss), 1);
+        assert_eq!(e2.stable_slider_breaks(), 0);
+
+        // 3. Classic: miss entire slider -> body Miss -> 0 SB, 1 Miss.
+        let e3 = run_map(osu, 0, true, &[]);
+        assert_eq!(e3.score.get_count(HitResult::Miss), 1);
+        assert_eq!(e3.stable_slider_breaks(), 0);
+
+        // 4. Lazer: miss head, catch tail -> head Miss (already counted in miss) -> 0 SB, 1 Miss.
+        let e4 = run_map(osu, 0, false, &frames_head_sb);
+        assert_eq!(e4.score.get_count(HitResult::Miss), 1);
+        assert_eq!(e4.stable_slider_breaks(), 0);
+
+        // 5. With tick: hit head, drop tick, catch tail -> classic=1 SB, lazer=0 SB.
+        let osu_with_tick = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|380:100,1,280
+";
+        let frames_tick_sb = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1100.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1800.0, position: (380.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 2050.0, position: (380.0, 100.0), left: true, right: false, smoke: false },
+        ];
+        let e5_classic = run_map(osu_with_tick, 0, true, &frames_tick_sb);
+        assert_eq!(e5_classic.score.get_count(HitResult::Miss), 0);
+        assert_eq!(e5_classic.stable_slider_breaks(), 1);
+
+        let e5_lazer = run_map(osu_with_tick, 0, false, &frames_tick_sb);
+        assert_eq!(e5_lazer.score.get_count(HitResult::Miss), 0);
+        assert_eq!(e5_lazer.stable_slider_breaks(), 0);
     }
 }
