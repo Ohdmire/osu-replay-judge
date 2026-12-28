@@ -262,9 +262,28 @@ impl ScoreProcessor {
 
     /// `ScoreProcessor.ApplyResultInternal`.
     pub fn apply_result(&mut self, judgement: Judgement, result: HitResult, raw_time: f64, time_offset: f64, has_windows: bool, gameplay_rate: f64) {
+        self.apply_result_with_combo(judgement, result, raw_time, time_offset, has_windows, gameplay_rate, None);
+    }
+
+    /// Like [`ScoreProcessor::apply_result`], allowing callers to override
+    /// whether `result` increments the combo counter (e.g. osu!stable classic
+    /// sliders increment combo on head/tick/repeat/tail hits rather than on
+    /// the slider body settlement).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_result_with_combo(
+        &mut self,
+        judgement: Judgement,
+        result: HitResult,
+        raw_time: f64,
+        time_offset: f64,
+        has_windows: bool,
+        gameplay_rate: f64,
+        increases_combo_override: Option<bool>,
+    ) {
         use hit_result_ext::*;
 
-        if increases_combo(result) {
+        let inc = increases_combo_override.unwrap_or_else(|| increases_combo(result));
+        if inc {
             self.combo += 1;
         } else if breaks_combo(result) {
             self.combo = 0;

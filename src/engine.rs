@@ -585,6 +585,24 @@ impl Engine {
         }
     }
 
+    fn classic_combo_override(
+        &self,
+        obj_idx: usize,
+        nested_idx: Option<usize>,
+        result: HitResult,
+    ) -> Option<bool> {
+        if !self.classic_slider_behaviour {
+            return None;
+        }
+        match (&self.objects[obj_idx].kind, nested_idx) {
+            (ProcKind::Slider { nested, .. }, Some(n)) if nested[n].kind == NestedKind::Tail => {
+                Some(result == HitResult::SmallTickHit)
+            }
+            (ProcKind::Slider { .. }, None) => Some(false),
+            _ => None,
+        }
+    }
+
     // ------------------------------------------------------------------
     // Autoplay simulation (max statistics)
     // ------------------------------------------------------------------
@@ -610,8 +628,9 @@ impl Engine {
 
         for (obj_idx, nested_idx) in order {
             let (judgement, has_windows) = self.judgement_for(obj_idx, nested_idx);
+            let combo_override = self.classic_combo_override(obj_idx, nested_idx, judgement.max_result);
             self.score
-                .apply_result(judgement, judgement.max_result, 0.0, 0.0, has_windows, 1.0);
+                .apply_result_with_combo(judgement, judgement.max_result, 0.0, 0.0, has_windows, 1.0, combo_override);
         }
 
         self.score.store_maxima();
@@ -1920,8 +1939,9 @@ impl Engine {
         let max_judgement_offset = if has_windows { MISS_WINDOW } else { 0.0 };
         let event_offset = (t - end_time).min(max_judgement_offset);
 
+        let combo_override = self.classic_combo_override(obj_idx, nested_idx, result);
         self.score
-            .apply_result(judgement, result, t, event_offset, has_windows, self.rate);
+            .apply_result_with_combo(judgement, result, t, event_offset, has_windows, self.rate, combo_override);
 
         // `JudgementResult.TimeAbsolute`: min(RawTime, GetEndTime() +
         // MaximumJudgementOffset). `event_offset` is already that clamped
@@ -2738,5 +2758,82 @@ SliderTickRate:1
         let e5_lazer = run_map(osu_with_tick, 0, false, &frames_tick_sb);
         assert_eq!(e5_lazer.score.get_count(HitResult::Miss), 0);
         assert_eq!(e5_lazer.stable_slider_breaks(), 0);
+    }
+
+    #[test]
+    fn classic_slider_tail_drop_and_body_combo_match_stable() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|240:100,1,140
+";
+        // 1. Classic: hit head, drop tail only -> body Ok, SmallTickMiss=1, highest_combo=1 (no +1 on body).
+        let frames_tail_drop = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1020.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+        ];
+        let e_tail_drop = run_map(osu, 0, true, &frames_tail_drop);
+        assert_eq!(e_tail_drop.score.get_count(HitResult::Ok), 1);
+        assert_eq!(e_tail_drop.score.get_count(HitResult::SmallTickMiss), 1);
+        assert_eq!(e_tail_drop.score.highest_combo, 1);
+
+        // 2. Classic: miss head, catch tail -> body Ok, highest_combo=1.
+        let frames_head_sb = vec![
+            ReplayFrame { time: 500.0, position: (240.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1150.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1500.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
+        ];
+        let e_head_sb = run_map(osu, 0, true, &frames_head_sb);
+        assert_eq!(e_head_sb.score.get_count(HitResult::Ok), 1);
+        assert_eq!(e_head_sb.score.highest_combo, 1);
+
+        // 3. Classic: full hit (head + tail) -> body Great, highest_combo=2.
+        let frames_full = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1500.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
+        ];
+        let e_full = run_map(osu, 0, true, &frames_full);
+        assert_eq!(e_full.score.get_count(HitResult::Great), 1);
+        assert_eq!(e_full.score.highest_combo, 2);
+
+        // 4. Classic with tick: hit head, drop tick and tail -> body Meh, highest_combo=1, final combo=0.
+        let osu_with_tick = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|380:100,1,280
+";
+        let frames_drop_tick_tail = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1100.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+        ];
+        let e_tick_tail_drop = run_map(osu_with_tick, 0, true, &frames_drop_tick_tail);
+        assert_eq!(e_tick_tail_drop.score.get_count(HitResult::Meh), 1);
+        assert_eq!(e_tick_tail_drop.score.highest_combo, 1);
+        assert_eq!(e_tick_tail_drop.score.combo, 0);
     }
 }
