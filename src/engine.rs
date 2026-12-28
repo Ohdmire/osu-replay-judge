@@ -525,6 +525,17 @@ impl Engine {
             .unwrap_or(&[])
     }
 
+    /// Accuracy for display/timeline: uses osu!stable basic-judgement
+    /// accuracy (`300/100/50/miss`) when `classic_slider_behaviour` is active,
+    /// and lazer's `ScoreProcessor::accuracy()` otherwise.
+    pub fn display_accuracy(&self) -> f64 {
+        if self.classic_slider_behaviour {
+            self.score.classic_accuracy()
+        } else {
+            self.score.accuracy()
+        }
+    }
+
     /// Count of combo-breaking slider breaks in classic (stable) mode.
     ///
     /// Returns `0` when `classic_slider_behaviour` is `false` (lazer mode),
@@ -2034,7 +2045,7 @@ impl Engine {
                         combo: self.score.combo,
                         score: self.score.total_score(),
                         classic_score: self.score.classic_display_score(),
-                        accuracy: self.score.accuracy(),
+                        accuracy: self.display_accuracy(),
                         unstable_rate: self.score.unstable_rate(),
                         time_offset: 0.0,
                         cursor: self.cursor,
@@ -2363,7 +2374,7 @@ impl Engine {
             combo: self.score.combo,
             score: self.score.total_score(),
             classic_score: self.score.classic_display_score(),
-            accuracy: self.score.accuracy(),
+            accuracy: self.display_accuracy(),
             unstable_rate: self.score.unstable_rate(),
             time_offset,
             cursor: self.cursor,

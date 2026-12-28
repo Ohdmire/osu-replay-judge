@@ -324,6 +324,21 @@ impl ScoreProcessor {
         }
     }
 
+    /// osu!stable (classic) accuracy formula: counts only basic object
+    /// judgements (`300 / 100 / 50 / miss`), excluding slider ticks/tails.
+    pub fn classic_accuracy(&self) -> f64 {
+        let n300 = self.count(HitResult::Great) as f64;
+        let n100 = self.count(HitResult::Ok) as f64;
+        let n50 = self.count(HitResult::Meh) as f64;
+        let nmiss = self.count(HitResult::Miss) as f64;
+        let total = n300 + n100 + n50 + nmiss;
+        if total > 0.0 {
+            (300.0 * n300 + 100.0 * n100 + 50.0 * n50) / (300.0 * total)
+        } else {
+            1.0
+        }
+    }
+
     fn combo_progress(&self) -> f64 {
         if self.maximum_combo_portion > 0.0 {
             self.current_combo_portion / self.maximum_combo_portion
@@ -474,5 +489,27 @@ mod tests {
         sp3.apply_result(j_cl, HitResult::LargeTickHit, 400.0, 200.0, false, 1.5);
         let ur3 = sp3.unstable_rate().unwrap();
         assert!((ur3 - 200.0).abs() < 1e-9, "CL head DT 1.5x UR should be 200, got {ur3}");
+    }
+
+    #[test]
+    fn classic_accuracy_excludes_slider_ticks_and_tails() {
+        let mut sp = ScoreProcessor::new(1.0);
+        assert_eq!(sp.classic_accuracy(), 1.0);
+        assert_eq!(sp.accuracy(), 1.0);
+
+        let j_basic = Judgement { max_result: HitResult::Great };
+        let j_ltick = Judgement { max_result: HitResult::LargeTickHit };
+        let j_stick = Judgement { max_result: HitResult::SmallTickHit };
+
+        sp.apply_result(j_basic, HitResult::Great, 100.0, 0.0, true, 1.0);
+        sp.apply_result(j_basic, HitResult::Ok, 200.0, 0.0, true, 1.0);
+        sp.apply_result(j_ltick, HitResult::LargeTickHit, 250.0, 0.0, false, 1.0);
+        sp.apply_result(j_stick, HitResult::SmallTickHit, 300.0, 0.0, false, 1.0);
+
+        let expected_classic = (300.0 + 100.0) / (300.0 * 2.0);
+        let expected_lazer = (300.0 + 100.0 + 30.0 + 10.0) / (300.0 + 300.0 + 30.0 + 10.0);
+        assert!((sp.classic_accuracy() - expected_classic).abs() < 1e-12);
+        assert!((sp.accuracy() - expected_lazer).abs() < 1e-12);
+        assert!(sp.accuracy() > sp.classic_accuracy());
     }
 }

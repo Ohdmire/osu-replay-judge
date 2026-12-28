@@ -131,7 +131,7 @@ fn main() {
         println!("  \"total_score\": {},", score.total_score());
         println!("  \"classic_display_score\": {},", score.classic_display_score());
         println!("  \"max_combo\": {},", score.highest_combo);
-        println!("  \"accuracy\": {},", score.accuracy());
+        println!("  \"accuracy\": {},", engine.display_accuracy());
         match score.unstable_rate() {
             Some(ur) => println!("  \"unstable_rate\": {},", ur),
             None => println!("  \"unstable_rate\": null,"),
@@ -149,7 +149,7 @@ fn main() {
         println!("total score (standardised): {}", score.total_score());
         println!("total score (classic view): {}", score.classic_display_score());
         println!("max combo: {}", score.highest_combo);
-        println!("accuracy:  {:.6}%", score.accuracy() * 100.0);
+        println!("accuracy:  {:.6}%", engine.display_accuracy() * 100.0);
         match score.unstable_rate() {
             Some(ur) => println!("unstable rate: {:.4}", ur),
             None => println!("unstable rate: n/a"),
