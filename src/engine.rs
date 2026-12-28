@@ -155,6 +155,22 @@ struct SliderRuntime {
     head_lifetime_end: Option<f64>,
     /// True once `headContainer.UpdateChildrenLife()` marks the head dead.
     head_expired: bool,
+    /// Stable replay tracking button mask (`0=None, 1=Left, 2=Right, 3=Left|Right`).
+    stable_down_button: u8,
+    /// Timestamp when stable slider tracking last started.
+    slide_start: Option<f64>,
+}
+
+#[derive(Default)]
+struct StableKeyState {
+    prev_left: bool,
+    prev_right: bool,
+    left_cond: bool,
+    right_cond: bool,
+    game_down_state: bool,
+    mouse_down_button: u8,
+    last_button: u8,
+    last_button2: u8,
 }
 
 #[derive(Default)]
@@ -289,6 +305,7 @@ pub struct Engine {
     cursor: Vec2,
     pressed: Vec<Action>,
     prev_tick_time: Option<f64>,
+    stable_keys: StableKeyState,
     relax_state: RelaxRuntime,
     autopilot_frames: Vec<ReplayFrame>,
     autopilot_frame: isize,
@@ -468,6 +485,7 @@ impl Engine {
             cursor: Vec2::new(256.0, 192.0),
             pressed: Vec::new(),
             prev_tick_time: None,
+            stable_keys: StableKeyState::default(),
             relax_state: RelaxRuntime::default(),
             autopilot_frames,
             autopilot_frame: -1,
@@ -679,6 +697,12 @@ impl Engine {
         // few ms) are phase-sensitive: the phase must be canonical to
         // match lazer's clock lattice, whose frames tick at multiples of
         // 1000/60 from zero.
+        let use_stable_replay_loop = self.is_legacy_replay
+            && self.classic_slider_behaviour
+            && !self.relax
+            && !self.autopilot
+            && !self.autoplay;
+
         let frame_step = SIXTY_FRAME_TIME * if self.rate > 0.0 { self.rate } else { 1.0 };
         let grid_start = (gameplay_start / frame_step).ceil() * frame_step;
         let mut reference = grid_start;
@@ -698,35 +722,59 @@ impl Engine {
 
             reference += frame_step;
 
-            // Stability iterations until the manual clock reaches the reference.
-            loop {
-                let diff = reference - manual;
-                let proposed = if diff.abs() > ALLOWED_IMPORTANT_TIME_SPAN {
-                    manual + SIXTY_FRAME_TIME
+            if use_stable_replay_loop {
+                // Mirror `danser-go`'s `processStable`: only run gameplay/slider
+                // judgements on actual `.osr` replay frames (post-20190506 handling),
+                // never on synthetic interpolated frames between replay frames.
+                if next_frame < frames.len() {
+                    while next_frame < frames.len() && frames[next_frame].time <= reference.floor() {
+                        let f = &frames[next_frame];
+                        next_frame += 1;
+                        self.tick_stable_frame(
+                            f.time.trunc(),
+                            Vec2::new(f.position.0, f.position.1),
+                            f.left,
+                            f.right,
+                        );
+                    }
                 } else {
-                    reference
-                };
-
-                let update_time = if next_frame < frames.len() && frames[next_frame].time <= proposed {
-                    let t = frames[next_frame].time;
-                    next_frame += 1;
-                    t
-                } else {
-                    let frame_start = if next_frame == 0 {
-                        f64::NEG_INFINITY
+                    let last_cursor = frames
+                        .last()
+                        .map(|f| Vec2::new(f.position.0, f.position.1))
+                        .unwrap_or(Vec2::new(OBJECT_RADIUS_CENTER.0, OBJECT_RADIUS_CENTER.1));
+                    self.tick_stable_frame(reference.floor(), last_cursor, false, false);
+                }
+            } else {
+                // Stability iterations until the manual clock reaches the reference.
+                loop {
+                    let diff = reference - manual;
+                    let proposed = if diff.abs() > ALLOWED_IMPORTANT_TIME_SPAN {
+                        manual + SIXTY_FRAME_TIME
                     } else {
-                        frames[next_frame - 1].time
+                        reference
                     };
-                    let frame_end = frames.get(next_frame).map(|f| f.time).unwrap_or(f64::INFINITY);
-                    proposed.min(frame_end).max(frame_start)
-                };
 
-                self.tick_at(frames, next_frame, update_time);
-                manual = update_time;
+                    let update_time = if next_frame < frames.len() && frames[next_frame].time <= proposed {
+                        let t = frames[next_frame].time;
+                        next_frame += 1;
+                        t
+                    } else {
+                        let frame_start = if next_frame == 0 {
+                            f64::NEG_INFINITY
+                        } else {
+                            frames[next_frame - 1].time
+                        };
+                        let frame_end = frames.get(next_frame).map(|f| f.time).unwrap_or(f64::INFINITY);
+                        proposed.min(frame_end).max(frame_start)
+                    };
 
-                // timeBehind == 0 -> stop catch-up for this game frame.
-                if update_time == reference {
-                    break;
+                    self.tick_at(frames, next_frame, update_time);
+                    manual = update_time;
+
+                    // timeBehind == 0 -> stop catch-up for this game frame.
+                    if update_time == reference {
+                        break;
+                    }
                 }
             }
 
@@ -889,6 +937,363 @@ impl Engine {
         }
 
         self.prev_tick_time = Some(t);
+    }
+
+    // ------------------------------------------------------------------
+    // Stable replay simulation (danser-go `processStable` semantics)
+    // ------------------------------------------------------------------
+
+    fn tick_stable_frame(&mut self, t: f64, cursor: Vec2, left: bool, right: bool) {
+        self.cursor = cursor;
+
+        // `OsuRuleSet.UpdateClickFor` button transition tracking.
+        let left_cond = !self.stable_keys.prev_left && left;
+        let right_cond = !self.stable_keys.prev_right && right;
+        self.stable_keys.left_cond = left_cond;
+        self.stable_keys.right_cond = right_cond;
+
+        if self.stable_keys.prev_left != left || self.stable_keys.prev_right != right {
+            self.stable_keys.game_down_state = left || right;
+            self.stable_keys.last_button2 = self.stable_keys.last_button;
+            self.stable_keys.last_button = self.stable_keys.mouse_down_button;
+            self.stable_keys.mouse_down_button = (if left { 1 } else { 0 }) | (if right { 2 } else { 0 });
+        }
+
+        self.pressed.clear();
+        if left {
+            self.pressed.push(Action::Left);
+        }
+        if right {
+            self.pressed.push(Action::Right);
+        }
+
+        // Phase 1: UpdateClickFor
+        if left_cond {
+            self.dispatch_press_stable(t, Action::Left);
+        }
+        if right_cond {
+            self.dispatch_press_stable(t, Action::Right);
+        }
+
+        self.stable_keys.prev_left = left;
+        self.stable_keys.prev_right = right;
+
+        // Phase 2: UpdateNormalFor (start_time order, one active slider at a time)
+        let order = self.input_order.clone();
+        let mut was_slider_already = false;
+        for &obj_idx in &order {
+            if t < self.objects[obj_idx].start_time - self.objects[obj_idx].time_preempt {
+                continue;
+            }
+            match &self.objects[obj_idx].kind {
+                ProcKind::Slider { .. } => {
+                    if was_slider_already {
+                        continue;
+                    }
+                    if !self.runtime[obj_idx].judged {
+                        was_slider_already = true;
+                        self.slider_update_normal_stable(obj_idx, t);
+                    }
+                }
+                ProcKind::Spinner { .. } => self.spinner_update(obj_idx, t),
+                ProcKind::Circle => {}
+            }
+        }
+
+        // Phase 3: UpdatePostFor
+        for &obj_idx in &order {
+            if t < self.objects[obj_idx].start_time - self.objects[obj_idx].time_preempt {
+                continue;
+            }
+            match &self.objects[obj_idx].kind {
+                ProcKind::Circle => {
+                    if !self.runtime[obj_idx].judged {
+                        let time_offset = t - self.objects[obj_idx].start_time.trunc();
+                        if !self.windows.can_be_hit(time_offset) {
+                            let judgement = Judgement { max_result: HitResult::Great };
+                            let result = judgement.min_result();
+                            self.runtime[obj_idx].judged = true;
+                            self.runtime[obj_idx].result = Some(result);
+                            self.apply_score(obj_idx, None, judgement, result, t, time_offset, true, "circle");
+                        }
+                    }
+                }
+                ProcKind::Slider { .. } => self.slider_update_post_stable(obj_idx, t),
+                ProcKind::Spinner { .. } => {}
+            }
+        }
+
+        self.prev_tick_time = Some(t);
+    }
+
+    fn dispatch_press_stable(&mut self, t: f64, action: Action) {
+        self.presses.push((t, self.cursor));
+        for obj_idx in self.input_order.clone() {
+            let obj = &self.objects[obj_idx];
+            if t < obj.start_time - obj.time_preempt {
+                continue;
+            }
+
+            let (is_head, receptor_pos, radius, can_be_hit) = match &obj.kind {
+                ProcKind::Circle => (
+                    false,
+                    obj.stacked_position(),
+                    obj.radius,
+                    !self.runtime[obj_idx].judged,
+                ),
+                ProcKind::Slider { .. } => {
+                    let head_judged = head_index_of(obj)
+                        .map(|hi| self.runtime[obj_idx].nested_judged[hi])
+                        .unwrap_or(true);
+                    (
+                        true,
+                        obj.stacked_position(),
+                        obj.radius,
+                        !head_judged && !self.runtime[obj_idx].judged,
+                    )
+                }
+                ProcKind::Spinner { .. } => continue,
+            };
+
+            if !can_be_hit {
+                continue;
+            }
+
+            let hovered = Vec2::distance(self.cursor, receptor_pos) <= radius;
+            if !hovered {
+                continue;
+            }
+
+            self.circle_hit_attempt_stable(obj_idx, is_head, t, action);
+            break;
+        }
+    }
+
+    fn circle_hit_attempt_stable(&mut self, obj_idx: usize, is_head: bool, t: f64, action: Action) {
+        if is_head {
+            let head_idx = head_index_of(&self.objects[obj_idx]).unwrap();
+            if self.runtime[obj_idx].nested_judged[head_idx] {
+                return;
+            }
+        } else if self.runtime[obj_idx].judged {
+            return;
+        }
+
+        let start_time = if is_head {
+            head_start(&self.objects[obj_idx]).trunc()
+        } else {
+            self.objects[obj_idx].start_time.trunc()
+        };
+        let time_offset = t - start_time;
+
+        let result = if is_head {
+            let base = self.windows.result_for(time_offset);
+            if hit_result_ext::is_hit(base) {
+                HitResult::LargeTickHit
+            } else {
+                HitResult::LargeTickMiss
+            }
+        } else {
+            self.windows.result_for(time_offset)
+        };
+
+        let click_action = self.legacy_check_hittable(obj_idx, is_head, t, result);
+        if result == HitResult::None || click_action != ClickAction::Hit {
+            if click_action == ClickAction::Shake {
+                self.shakes.push(ShakeEvent { time: t, object_index: obj_idx, is_head });
+            }
+            return;
+        }
+
+        let max_judgement = if is_head {
+            Judgement { max_result: HitResult::LargeTickHit }
+        } else {
+            Judgement { max_result: HitResult::Great }
+        };
+
+        if is_head {
+            let down_button = if self.stable_keys.left_cond {
+                1
+            } else if self.stable_keys.right_cond {
+                2
+            } else if self.stable_keys.mouse_down_button != 0 {
+                self.stable_keys.mouse_down_button
+            } else if action == Action::Left {
+                1
+            } else {
+                2
+            };
+            self.runtime[obj_idx].slider.stable_down_button = down_button;
+            if self.runtime[obj_idx].slider.head_hit_action.is_none() {
+                self.runtime[obj_idx].slider.head_hit_action = Some(action);
+            }
+
+            let head_idx = head_index_of(&self.objects[obj_idx]).unwrap();
+            self.set_nested_result(obj_idx, head_idx, result, t, max_judgement, true, "head");
+        } else {
+            self.runtime[obj_idx].judged = true;
+            self.runtime[obj_idx].result = Some(result);
+            self.apply_score(obj_idx, None, max_judgement, result, t, time_offset, true, "circle");
+        }
+    }
+
+    fn slider_update_normal_stable(&mut self, obj_idx: usize, t: f64) {
+        let start_i = self.objects[obj_idx].start_time.trunc();
+        if t < start_i || self.runtime[obj_idx].judged {
+            return;
+        }
+
+        let sk = &self.stable_keys;
+        let mouse_down_acceptable_swap = sk.game_down_state
+            && !(sk.last_button == 3 && sk.last_button2 == sk.mouse_down_button);
+
+        let mut mouse_down_acceptable = false;
+        if sk.game_down_state {
+            let cur_down = self.runtime[obj_idx].slider.stable_down_button;
+            if cur_down == 0 || (sk.mouse_down_button != 3 && mouse_down_acceptable_swap) {
+                let new_down = if sk.left_cond {
+                    1
+                } else if sk.right_cond {
+                    2
+                } else {
+                    sk.mouse_down_button
+                };
+                self.runtime[obj_idx].slider.stable_down_button = new_down;
+                mouse_down_acceptable = true;
+            } else if (sk.mouse_down_button & cur_down) > 0 {
+                mouse_down_acceptable = true;
+            }
+        } else {
+            self.runtime[obj_idx].slider.stable_down_button = 0;
+        }
+        mouse_down_acceptable = mouse_down_acceptable || mouse_down_acceptable_swap;
+
+        let was_sliding = self.runtime[obj_idx].slider.tracking;
+        let (ball, radius) = {
+            let obj = &self.objects[obj_idx];
+            let duration = match &obj.kind {
+                ProcKind::Slider { duration, .. } => *duration,
+                _ => return,
+            };
+            let progress = if duration > 0.0 {
+                ((t - obj.start_time) / duration).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let ball = obj.stacked_position() + path_position_at(obj, progress);
+            let r = if was_sliding {
+                (obj.radius as f64) * (FOLLOW_AREA as f64)
+            } else {
+                obj.radius as f64
+            };
+            (ball, r)
+        };
+
+        let dx = self.cursor.x as f64 - ball.x as f64;
+        let dy = self.cursor.y as f64 - ball.y as f64;
+        let in_area = (dx * dx + dy * dy) < (radius * radius);
+        let allowable = mouse_down_acceptable && in_area;
+
+        if allowable && !was_sliding {
+            self.runtime[obj_idx].slider.tracking = true;
+            self.runtime[obj_idx].slider.slide_start = Some(t);
+            self.runtime[obj_idx].slider.tracking_events.push((t, true));
+        }
+
+        // `processTicksStable`: evaluate passed unjudged non-head nested points once.
+        let passed_points: Vec<(usize, f64)> = {
+            let obj = &self.objects[obj_idx];
+            nested_of(obj)
+                .iter()
+                .enumerate()
+                .filter(|&(i, n)| n.kind != NestedKind::Head && !self.runtime[obj_idx].nested_judged[i])
+                .filter_map(|(i, n)| {
+                    let pt = stable_nested_point_time(obj, n);
+                    if pt <= t { Some((i, pt)) } else { None }
+                })
+                .collect()
+        };
+
+        for (n_idx, point_time) in passed_points {
+            let slide_ok = self.runtime[obj_idx]
+                .slider
+                .slide_start
+                .is_some_and(|s| s <= point_time);
+            if allowable && slide_ok {
+                self.nested_hit_forcefully(obj_idx, n_idx, t);
+            } else {
+                self.nested_miss_forcefully(obj_idx, n_idx, t);
+            }
+        }
+
+        let has_remaining_non_head = {
+            let obj = &self.objects[obj_idx];
+            nested_of(obj)
+                .iter()
+                .enumerate()
+                .any(|(i, n)| n.kind != NestedKind::Head && !self.runtime[obj_idx].nested_judged[i])
+        };
+
+        if !allowable && self.runtime[obj_idx].slider.tracking && has_remaining_non_head {
+            self.runtime[obj_idx].slider.tracking = false;
+            self.runtime[obj_idx].slider.tracking_events.push((t, false));
+        }
+    }
+
+    fn slider_update_post_stable(&mut self, obj_idx: usize, t: f64) {
+        if let Some(end) = self.runtime[obj_idx].slider.head_lifetime_end {
+            if t >= end {
+                self.runtime[obj_idx].slider.head_expired = true;
+            }
+        }
+
+        // `Slider.processHeadMiss`
+        if let Some(head_idx) = head_index_of(&self.objects[obj_idx]) {
+            if !self.runtime[obj_idx].nested_judged[head_idx] && !self.runtime[obj_idx].judged {
+                let time_offset = t - self.objects[obj_idx].start_time.trunc();
+                if !self.windows.can_be_hit(time_offset) {
+                    let (judgement, has_windows) = self.judgement_for(obj_idx, Some(head_idx));
+                    let result = judgement.min_result();
+                    self.set_nested_result(obj_idx, head_idx, result, t, judgement, has_windows, "head");
+                }
+            }
+        }
+
+        // `Slider.UpdatePostFor` body settlement
+        if !self.runtime[obj_idx].judged && t >= self.objects[obj_idx].end_time.trunc() {
+            if let Some(head_idx) = head_index_of(&self.objects[obj_idx]) {
+                if !self.runtime[obj_idx].nested_judged[head_idx] {
+                    // Very short slider ended before head miss window expired:
+                    // arm head as unhit without emitting a post-end miss reset.
+                    self.runtime[obj_idx].nested_judged[head_idx] = true;
+                }
+            }
+
+            let (judgement, has_windows) = self.judgement_for(obj_idx, None);
+            let nested_len = self.runtime[obj_idx].nested_judged.len();
+            let hit_ticks = self.runtime[obj_idx]
+                .nested_results
+                .iter()
+                .filter(|r| r.map(hit_result_ext::is_hit).unwrap_or(false))
+                .count();
+
+            let result = if hit_ticks == nested_len {
+                HitResult::Great
+            } else if hit_ticks == 0 {
+                HitResult::Miss
+            } else {
+                let hit_fraction = hit_ticks as f64 / nested_len as f64;
+                if hit_fraction >= 0.5 {
+                    HitResult::Ok
+                } else {
+                    HitResult::Meh
+                }
+            };
+
+            self.runtime[obj_idx].judged = true;
+            self.runtime[obj_idx].result = Some(result);
+            self.apply_score(obj_idx, None, judgement, result, t, 0.0, has_windows, "slider");
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2221,6 +2626,19 @@ fn nested_of(obj: &ProcObject) -> &[crate::process::NestedObj] {
     }
 }
 
+fn stable_nested_point_time(obj: &ProcObject, nested: &crate::process::NestedObj) -> f64 {
+    match nested.kind {
+        NestedKind::Tail => {
+            let start_i = obj.start_time.trunc() as i64;
+            let end_i = obj.end_time.trunc() as i64;
+            let dur_i = (obj.end_time - obj.start_time).trunc() as i64;
+            (start_i + dur_i / 2).max(end_i - 36) as f64
+        }
+        NestedKind::Tick | NestedKind::Repeat => nested.time.trunc(),
+        NestedKind::Head => obj.start_time.trunc(),
+    }
+}
+
 fn nested_label(obj: &ProcObject, nested_idx: usize) -> String {
     let nested = nested_of(obj);
     match nested[nested_idx].kind {
@@ -2369,6 +2787,7 @@ SliderTickRate:1
         // clicking at t=1300 must reach and hit the circle at object_index 1.
         let frames = vec![
             ReplayFrame { time: 500.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1130.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
             ReplayFrame { time: 1300.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
             ReplayFrame { time: 1350.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
         ];
@@ -2700,6 +3119,7 @@ SliderTickRate:1
         let frames_head_sb = vec![
             ReplayFrame { time: 500.0, position: (240.0, 100.0), left: false, right: false, smoke: false },
             ReplayFrame { time: 1150.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1400.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
             ReplayFrame { time: 1500.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
         ];
         let e1 = run_map(osu, 0, true, &frames_head_sb);
@@ -2793,6 +3213,7 @@ SliderTickRate:1
         let frames_head_sb = vec![
             ReplayFrame { time: 500.0, position: (240.0, 100.0), left: false, right: false, smoke: false },
             ReplayFrame { time: 1150.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1400.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
             ReplayFrame { time: 1500.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
         ];
         let e_head_sb = run_map(osu, 0, true, &frames_head_sb);
@@ -2835,5 +3256,110 @@ SliderTickRate:1
         assert_eq!(e_tick_tail_drop.score.get_count(HitResult::Meh), 1);
         assert_eq!(e_tick_tail_drop.score.highest_combo, 1);
         assert_eq!(e_tick_tail_drop.score.combo, 0);
+    }
+
+    #[test]
+    fn stable_integer_tail_time_matches_keyframe_before_float_tail() {
+        // beat_length = 411.76 -> duration = 0.725 * 411.76 = 298.526ms
+        // start = 1000.0, end = 1298.526
+        // float tail = 1262.526; stable int tail = max(1000 + 298/2, 1298 - 36) = 1262.
+        // Keyframe at 1262 is held, released at 1263 -> stable catches tail (Great)!
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,411.76,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|201.5:100,1,101.5
+";
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1262.0, position: (201.5, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1263.0, position: (201.5, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1320.0, position: (201.5, 100.0), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 0, true, &frames);
+        assert_eq!(e.score.get_count(HitResult::Great), 1);
+        assert_eq!(e.score.get_count(HitResult::SmallTickHit), 1);
+        assert_eq!(e.score.get_count(HitResult::SmallTickMiss), 0);
+        assert_eq!(e.score.highest_combo, 2);
+    }
+
+    #[test]
+    fn stable_single_point_tail_check_does_not_rescue_after_tail_time() {
+        // Slider 1000..1500 -> stable tail = 1464.
+        // Cursor is outside follow circle (2.4 * 36.48 = 87.55) at t=1464,
+        // then moves back inside at t=1466 -> stable must NOT rescue the tail.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|240:100,1,140
+";
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1464.0, position: (240.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1466.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1520.0, position: (240.0, 100.0), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 0, true, &frames);
+        assert_eq!(e.score.get_count(HitResult::Ok), 1);
+        assert_eq!(e.score.get_count(HitResult::SmallTickMiss), 1);
+        assert_eq!(e.score.highest_combo, 1);
+    }
+
+    #[test]
+    fn stable_short_slider_clamps_tail_to_half_duration() {
+        // beat_length = 200 -> duration = 0.25 * 200 = 50ms (start=1000, end=1050).
+        // Unclamped end - 36 = 1014; clamped max(1000 + 50/2, 1050 - 36) = 1025.
+        // Keyframe at 1014 is held, released at 1020 (before 1025) -> stable drops tail!
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,200,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|135:100,1,35
+";
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1014.0, position: (135.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1020.0, position: (135.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1025.0, position: (135.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1060.0, position: (135.0, 100.0), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 0, true, &frames);
+        assert_eq!(e.score.get_count(HitResult::Ok), 1);
+        assert_eq!(e.score.get_count(HitResult::SmallTickMiss), 1);
+        assert_eq!(e.score.highest_combo, 1);
     }
 }
