@@ -320,6 +320,9 @@ pub struct Engine {
     relax_perfect_timing: bool,
     is_legacy_replay: bool,
     half_time: bool,
+    easy: bool,
+    sudden_death: bool,
+    perfect: bool,
     old_spinner_scoring: bool,
     old_post_handling: bool,
     base_hp: f32,
@@ -541,6 +544,9 @@ impl Engine {
             relax_perfect_timing: mods.relax_perfect_timing,
             is_legacy_replay: mods.classic,
             half_time: mods.half_time,
+            easy: mods.easy,
+            sudden_death: mods.sudden_death,
+            perfect: mods.perfect,
             old_spinner_scoring: false,
             old_post_handling: false,
             base_hp,
@@ -2422,7 +2428,9 @@ impl Engine {
             rt.total_accumulated_rotation = (rt.stable_rotation_count_fd / rate).to_degrees() as f32;
             rt.display_rotation = rt.total_accumulated_rotation;
             rt.spm = rt.stable_rpm as f32;
-            rt.stable_visual_total_rotation = Some(rt.stable_rotation_count_f * 360.0);
+            // `stable_rotation_count_f` counts half-rotations (`|delta| / PI`), so
+            // 180° per unit gives full visual degrees (2.0 half-rotations = 360°).
+            rt.stable_visual_total_rotation = Some(rt.stable_rotation_count_f * 180.0);
 
             if rt.stable_rotation_count != rt.stable_last_rotation_count {
                 rt.stable_scoring_rotation_count += 1;
@@ -2858,6 +2866,43 @@ impl Engine {
     ///   → `LegacyDrainingHealthProcessor`): the stable-style iterative
     ///   `testDrop` solver, increases scaled by the solved
     ///   `HpMultiplierNormal`, and NO combo-end bonus.
+    /// Build sorted, merged, finite `[p0, p1]` no-drain intervals from
+    /// `self.breaks`, discarding breaks that fall entirely before the first
+    /// hit object or after the last hit object so `-inf`/`+inf` never leak
+    /// into `HealthInfo::no_drain` or downstream consumers.
+    fn build_no_drain(&self, trunc_times: bool) -> Vec<(f64, f64)> {
+        let mut raw: Vec<(f64, f64)> = Vec::new();
+        for &(b0, b1) in &self.breaks {
+            let p0 = self
+                .objects
+                .iter()
+                .map(|o| if trunc_times { o.end_time.trunc() } else { o.end_time })
+                .filter(|&t| t <= b0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let p1 = self
+                .objects
+                .iter()
+                .map(|o| if trunc_times { o.start_time.trunc() } else { o.start_time })
+                .filter(|&t| t >= b1)
+                .fold(f64::INFINITY, f64::min);
+            if p0.is_finite() && p1.is_finite() && p1 > p0 {
+                raw.push((p0, p1));
+            }
+        }
+        raw.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
+        for (p0, p1) in raw {
+            if let Some(last) = merged.last_mut() {
+                if p0 <= last.1 {
+                    last.1 = last.1.max(p1);
+                    continue;
+                }
+            }
+            merged.push((p0, p1));
+        }
+        merged
+    }
+
     fn build_health(&self) -> crate::health::HealthInfo {
         use crate::health as h;
 
@@ -2873,22 +2918,7 @@ impl Engine {
                 .map(|o| o.end_time.trunc())
                 .unwrap_or(0.0);
 
-            let mut no_drain: Vec<(f64, f64)> = Vec::new();
-            for &(b0, b1) in &self.breaks {
-                let p0 = self
-                    .objects
-                    .iter()
-                    .map(|o| o.end_time.trunc())
-                    .filter(|&t| t <= b0)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let p1 = self
-                    .objects
-                    .iter()
-                    .map(|o| o.start_time.trunc())
-                    .filter(|&t| t >= b1)
-                    .fold(f64::INFINITY, f64::min);
-                no_drain.push((p0, p1));
-            }
+            let no_drain = self.build_no_drain(true);
 
             let spinner_ratio = h::difficulty_range(self.od, 3.0, 5.0, 7.5);
             let mut objs: Vec<h::StableHealthObject> = Vec::with_capacity(self.objects.len());
@@ -2948,13 +2978,15 @@ impl Engine {
             let mut hp = 1.0f64;
             let mut prev_t = drain_start;
             let mut failed = false;
+            let mut recoveries: u8 = if self.easy && !self.sudden_death && !self.perfect { 2 } else { 0 };
             let mut current_katu = 0u32;
             let mut current_bad = 0u32;
             let mut judged_top = vec![false; self.objects.len()];
 
             for e in &self.timeline {
-                hp = (hp - info.drain_rate * h::drain_span(&info, prev_t, e.time)).max(0.0);
-                prev_t = e.time;
+                let ev_t = e.time.max(prev_t);
+                hp = (hp - info.drain_rate * h::drain_span(&info, prev_t, ev_t)).max(0.0);
+                prev_t = ev_t;
 
                 let is_tick = e.label.starts_with("tick");
                 let is_spinner_spin = e.label == "sspin";
@@ -3008,9 +3040,14 @@ impl Engine {
                 hp = (hp + amount).clamp(0.0, 1.0);
                 let is_bonus_judgement = e.label == "stick" || is_spinner_spin || h::is_bonus(e.result);
                 if hp <= 1e-7 && !is_bonus_judgement && e.result != HitResult::IgnoreHit {
-                    failed = true;
+                    if recoveries > 0 {
+                        recoveries -= 1;
+                        hp = (hp + 0.8).clamp(0.0, 1.0);
+                    } else {
+                        failed = true;
+                    }
                 }
-                events.push((e.time, hp));
+                events.push((ev_t, hp));
             }
 
             info.events = events;
@@ -3024,22 +3061,7 @@ impl Engine {
         // No-drain periods: `PeriodTracker` over `beatmap.Breaks` - each
         // break widens to the surrounding object gap
         // (`[last object end <= break.start, first object start >= break.end]`).
-        let mut no_drain: Vec<(f64, f64)> = Vec::new();
-        for &(b0, b1) in &self.breaks {
-            let p0 = self
-                .objects
-                .iter()
-                .map(|o| o.end_time)
-                .filter(|&t| t <= b0)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let p1 = self
-                .objects
-                .iter()
-                .map(|o| o.start_time)
-                .filter(|&t| t >= b1)
-                .fold(f64::INFINITY, f64::min);
-            no_drain.push((p0, p1));
-        }
+        let no_drain = self.build_no_drain(false);
 
         let mut info = crate::health::HealthInfo {
             drain_start,
@@ -3168,10 +3190,12 @@ impl Engine {
         let mut prev_t = drain_start;
         let mut combo_result = 2u8; // ComboResult: None=0 < Good=1 < Perfect=2
         let mut failed = false;
+        let mut recoveries: u8 = if self.easy && !self.sudden_death && !self.perfect { 2 } else { 0 };
 
         for e in &self.timeline {
-            hp = (hp - info.drain_rate * h::drain_span(&info, prev_t, e.time)).max(0.0);
-            prev_t = e.time;
+            let ev_t = e.time.max(prev_t);
+            hp = (hp - info.drain_rate * h::drain_span(&info, prev_t, ev_t)).max(0.0);
+            prev_t = ev_t;
 
             let is_tick = e.label.starts_with("tick");
             let base_amount = h::increase_for(e.result, is_tick, self.hp_drain);
@@ -3222,10 +3246,15 @@ impl Engine {
             // `Precision.AlmostBigger(0, hp)` uses 1e-7 tolerance).
             let is_bonus_judgement = e.label == "stick" || h::is_bonus(e.result);
             if hp <= 1e-7 && !is_bonus_judgement && e.result != HitResult::IgnoreHit {
-                failed = true;
+                if recoveries > 0 {
+                    recoveries -= 1;
+                    hp = (hp + 0.8).clamp(0.0, 1.0);
+                } else {
+                    failed = true;
+                }
             }
 
-            events.push((e.time, hp));
+            events.push((ev_t, hp));
         }
 
         info.events = events;
@@ -4406,5 +4435,195 @@ SliderTickRate:1
         // and leaves spinner_ranges empty.
         assert!((engine.health.drain_start - 1000.0).abs() < 1e-6);
         assert!(engine.health.spinner_ranges.is_empty());
+    }
+
+    #[test]
+    fn stable_spinner_visual_total_rotation_uses_180_per_half_spin() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+256,192,1000,12,0,4000
+";
+        let mut frames = Vec::new();
+        for i in 0..=180 {
+            frames.push(ReplayFrame {
+                time: 1000.0 + i as f64 * (1000.0 / 60.0),
+                position: (256.0, 192.0),
+                left: false,
+                right: false,
+                smoke: false,
+            });
+        }
+        let engine = run_map(osu, crate::mods::legacy_bits::SPUN_OUT, true, &frames);
+        let rt = engine.runtime[0].spinner.as_ref().unwrap();
+        assert!(rt.stable_rotation_count_f > 2.0, "spinner should have spun");
+        let expected_deg = rt.stable_rotation_count_f * 180.0;
+        assert!(
+            (rt.total_rotation() - expected_deg).abs() < 1e-3,
+            "expected {} deg (180 * half-spins {}), got {}",
+            expected_deg,
+            rt.stable_rotation_count_f,
+            rt.total_rotation()
+        );
+    }
+
+    #[test]
+    fn build_no_drain_drops_unbounded_breaks_and_merges_overlaps() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Events]
+2,100,500
+2,1200,2500
+2,1500,2800
+2,5500,7000
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+200,100,3000,1,0,0:0:0:0:
+300,100,5000,1,0,0:0:0:0:
+";
+        for classic in [true, false] {
+            let engine = run_map(osu, 0, classic, &[]);
+            assert_eq!(engine.health.no_drain.len(), 1, "classic={classic}: {:?}", engine.health.no_drain);
+            let (p0, p1) = engine.health.no_drain[0];
+            assert!(p0.is_finite() && p1.is_finite());
+            assert!((p0 - 1000.0).abs() < 1e-9 && (p1 - 3000.0).abs() < 1e-9);
+            let span = crate::health::drain_span(&engine.health, 1000.0, 5000.0);
+            assert!(span.is_finite() && (span - 2000.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn ez_mod_grants_two_extra_lives_before_failing() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:10
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+100,100,1200,1,0,0:0:0:0:
+100,100,1400,1,0,0:0:0:0:
+100,100,1600,1,0,0:0:0:0:
+";
+        let miss_entry = |idx: usize, t: f64| TimelineEntry {
+            time: t,
+            object_index: idx,
+            label: "circle".to_string(),
+            result: HitResult::Miss,
+            combo: 0,
+            score: 0,
+            classic_score: 0,
+            accuracy: 0.0,
+            unstable_rate: None,
+            time_offset: 0.0,
+            cursor: Vec2::new(0.0, 0.0),
+        };
+        let map = beatmap::decode(osu).unwrap();
+        for classic in [true, false] {
+            // NM fails immediately after HP hits zero.
+            let nm_mods = Mods::from_legacy(0, classic).unwrap();
+            let nm_diff = crate::process::apply_difficulty_mods(map.difficulty, false, false);
+            let mut nm = Engine::new(crate::process::process(&map, nm_diff, nm_mods.classic_slider_behaviour, false), &nm_mods);
+            nm.hp_drain = 10.0; // miss = -0.2 each -> 5 misses to reach 0.0
+            nm.timeline = (0..5).map(|i| miss_entry(i.min(3), 1000.0 + i as f64 * 100.0)).collect();
+            let nm_h = nm.build_health();
+            assert!(nm_h.failed, "NM classic={classic} must fail on first HP zero");
+
+            // EZ recovers +0.8 on first 2 HP zeros, surviving until the 3rd HP zero.
+            let ez_mods = Mods::from_legacy(crate::mods::legacy_bits::EASY, classic).unwrap();
+            let ez_diff = crate::process::apply_difficulty_mods(map.difficulty, false, true);
+            let mut ez = Engine::new(crate::process::process(&map, ez_diff, ez_mods.classic_slider_behaviour, false), &ez_mods);
+            ez.hp_drain = 10.0; // miss = -0.2 each
+            // 5 misses -> 0 -> +0.8 (1st recovery) -> 4 misses -> 0 -> +0.8 (2nd recovery) -> 4 misses -> 0 (fail!)
+            ez.timeline = (0..12).map(|i| miss_entry(i.min(3), 1000.0 + i as f64 * 10.0)).collect();
+            let h_survive = ez.build_health();
+            assert!(!h_survive.failed, "EZ classic={classic} should survive after 2 recoveries (12 misses)");
+            assert!(h_survive.events[4].1 > 0.7, "expected +0.8 recovery on 1st zero, got {}", h_survive.events[4].1);
+            assert!(h_survive.events[8].1 > 0.7, "expected +0.8 recovery on 2nd zero, got {}", h_survive.events[8].1);
+
+            ez.timeline.push(miss_entry(3, 1120.0));
+            let h_fail = ez.build_health();
+            assert!(h_fail.failed, "EZ classic={classic} must fail on 3rd HP zero");
+        }
+    }
+
+    #[test]
+    fn out_of_order_timeline_events_stay_monotonic_without_double_drain() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+200,100,3000,1,0,0:0:0:0:
+";
+        let mk = |idx: usize, t: f64| TimelineEntry {
+            time: t,
+            object_index: idx,
+            label: "circle".to_string(),
+            result: HitResult::Great,
+            combo: 1,
+            score: 0,
+            classic_score: 0,
+            accuracy: 1.0,
+            unstable_rate: None,
+            time_offset: 0.0,
+            cursor: Vec2::new(0.0, 0.0),
+        };
+        let map = beatmap::decode(osu).unwrap();
+        for classic in [true, false] {
+            let mods = Mods::from_legacy(0, classic).unwrap();
+            let diff = crate::process::apply_difficulty_mods(map.difficulty, false, false);
+            let mut e = Engine::new(crate::process::process(&map, diff, mods.classic_slider_behaviour, false), &mods);
+            e.timeline = vec![mk(0, 2500.0), mk(1, 1500.0), mk(1, 2000.0)];
+            let h = e.build_health();
+            assert_eq!(h.events.len(), 3);
+            assert!(h.events[0].0 <= h.events[1].0 && h.events[1].0 <= h.events[2].0, "classic={classic}: {:?}", h.events);
+            assert!((h.events[0].0 - 2500.0).abs() < 1e-9);
+            assert!((h.events[1].0 - 2500.0).abs() < 1e-9);
+            assert!((h.events[2].0 - 2500.0).abs() < 1e-9);
+            // Because ev_t is clamped to prev_t (2500), events 1 & 2 do NOT re-drain; Great only adds HP (clamped <= 1.0).
+            assert!(h.events[1].1 >= h.events[0].1 - 1e-12);
+            assert!(h.events[2].1 >= h.events[1].1 - 1e-12);
+        }
     }
 }

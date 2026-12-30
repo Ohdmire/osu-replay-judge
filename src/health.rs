@@ -146,7 +146,9 @@ pub fn compute_drain_rate_stable(
         for obj in objects {
             while current_break < breaks.len() && breaks[current_break].1 <= obj.start {
                 if breaks[current_break].0 >= last_time {
-                    last_time = obj.start;
+                    // Match `danser-go` v8+ (`healthprocessor.go`): skip up to the
+                    // break's end so `[pause.End, obj.start]` continues draining.
+                    last_time = breaks[current_break].1;
                 }
                 current_break += 1;
             }
@@ -461,7 +463,13 @@ pub fn compute_drain_rate_legacy(
 /// period (lazer drains per Update frame with the frame clamped into the
 /// drain window, and skips frames inside a no-drain period entirely).
 pub fn drain_span(info: &HealthInfo, a: f64, b: f64) -> f64 {
-    if info.drain_rate <= 0.0 || b <= a {
+    if info.drain_rate <= 0.0
+        || !info.drain_start.is_finite()
+        || !info.drain_end.is_finite()
+        || !a.is_finite()
+        || !b.is_finite()
+        || b <= a
+    {
         return 0.0;
     }
     let a = a.max(info.drain_start).min(info.drain_end);
@@ -471,6 +479,9 @@ pub fn drain_span(info: &HealthInfo, a: f64, b: f64) -> f64 {
     }
     let mut span = b - a;
     for &(p0, p1) in &info.no_drain {
+        if !p0.is_finite() || !p1.is_finite() || p1 <= p0 {
+            continue;
+        }
         let o0 = p0.max(a);
         let o1 = p1.min(b);
         if o1 > o0 {
@@ -481,6 +492,9 @@ pub fn drain_span(info: &HealthInfo, a: f64, b: f64) -> f64 {
     if !info.spinner_ranges.is_empty() {
         let mut spinner_overlap = 0.0;
         for &(s0, s1) in &info.spinner_ranges {
+            if !s0.is_finite() || !s1.is_finite() || s1 <= s0 {
+                continue;
+            }
             let o0 = s0.max(a);
             let o1 = s1.min(b);
             if o1 <= o0 {
@@ -488,6 +502,9 @@ pub fn drain_span(info: &HealthInfo, a: f64, b: f64) -> f64 {
             }
             let mut active = o1 - o0;
             for &(p0, p1) in &info.no_drain {
+                if !p0.is_finite() || !p1.is_finite() || p1 <= p0 {
+                    continue;
+                }
                 let n0 = p0.max(o0);
                 let n1 = p1.min(o1);
                 if n1 > n0 {
@@ -560,5 +577,29 @@ mod tests {
         ];
         let (drain, mn, mc) = compute_drain_rate_stable(&objs, 500.0, &[], 5.0);
         assert!(drain > 0.0 && mn >= 1.0 && mc >= 1.0);
+
+        // Non-finite intervals in no_drain/spinner_ranges are skipped safely.
+        let bad_info = HealthInfo {
+            drain_rate: 0.0002,
+            drain_start: 0.0,
+            drain_end: 5000.0,
+            no_drain: vec![(f64::NEG_INFINITY, 1000.0), (4000.0, f64::INFINITY)],
+            spinner_ranges: vec![(f64::NAN, 2000.0)],
+            events: Vec::new(),
+            failed: false,
+        };
+        let span = drain_span(&bad_info, 1000.0, 2000.0);
+        assert!(span.is_finite() && (span - 1000.0).abs() < 1e-9);
+
+        // Break ending before object start keeps [break_end, obj_start] draining (danser-go v8+).
+        let objs_gap = vec![
+            StableHealthObject { start: 1000.0, end: 1000.0, slider_repeats: 0, slider_ticks: 0, spinner_spins: 0, is_combo_end: false },
+            StableHealthObject { start: 10000.0, end: 10000.0, slider_repeats: 0, slider_ticks: 0, spinner_spins: 0, is_combo_end: true },
+        ];
+        let (drain_no_break, _, _) = compute_drain_rate_stable(&objs_gap, 500.0, &[], 5.0);
+        let (drain_short_break, _, _) = compute_drain_rate_stable(&objs_gap, 500.0, &[(1500.0, 3000.0)], 5.0);
+        let (drain_full_break, _, _) = compute_drain_rate_stable(&objs_gap, 500.0, &[(1500.0, 9500.0)], 5.0);
+        assert!(drain_short_break > drain_no_break);
+        assert!(drain_full_break > drain_short_break);
     }
 }
