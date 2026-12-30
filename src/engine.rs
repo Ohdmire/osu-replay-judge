@@ -600,6 +600,14 @@ impl Engine {
         &self.kiai_ranges
     }
 
+    /// Overrides the ScoreProcessor's total score multiplier before `run()`.
+    /// Used by hosts to fold lazer-only mod multipliers (e.g. `TC`, `BL`) into
+    /// the single `round_to_even` pass so both `total_score` and
+    /// `classic_display_score` stay exact.
+    pub fn set_score_multiplier(&mut self, multiplier: f64) {
+        self.score.score_multiplier = multiplier;
+    }
+
     /// Sets the osu! client version from the `.osr` header.
     /// Only applies when `is_legacy_replay` is true (stays isolated from Lazer `OsuModClassic`).
     /// - Pre-`20190510`: legacy spinner scoring thresholds and full passive drain during spinners.
@@ -4800,5 +4808,43 @@ SliderTickRate:1
             assert!(h.events[1].1 >= h.events[0].1 - 1e-12);
             assert!(h.events[2].1 >= h.events[1].1 - 1e-12);
         }
+    }
+
+    #[test]
+    fn set_score_multiplier_scales_both_total_and_classic_scores() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 900.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+        ];
+        let map = beatmap::decode(osu).unwrap();
+        let mods = Mods::from_legacy(crate::mods::legacy_bits::DOUBLETIME, false).unwrap();
+
+        let mut base = Engine::new(crate::process::process(&map, map.difficulty, false, false), &mods);
+        base.run(&frames);
+
+        let mut with_tc = Engine::new(crate::process::process(&map, map.difficulty, false, false), &mods);
+        with_tc.set_score_multiplier(mods.score_multiplier_v2() * 1.02);
+        with_tc.run(&frames);
+
+        let expected_total = crate::score::round_to_even(
+            with_tc.score.total_score_without_mods() as f64 * (mods.score_multiplier_v2() * 1.02),
+        ) as i64;
+        assert_eq!(with_tc.score.total_score(), expected_total);
+        assert!(with_tc.score.total_score() > base.score.total_score());
+        assert!(with_tc.score.classic_display_score() > base.score.classic_display_score());
     }
 }

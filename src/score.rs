@@ -679,4 +679,30 @@ mod tests {
         let rx = crate::mods::Mods::from_legacy(crate::mods::legacy_bits::RELAX, true).unwrap();
         assert_eq!(mod_multiplier_v1(&rx), 0.0);
     }
+
+    #[test]
+    fn single_pass_score_multiplier_avoids_double_rounding_for_tc_and_bl() {
+        // 975_125 * 1.10 = 1_072_637.5 -> round_to_even = 1_072_638
+        // 1_072_638 * 1.02 = 1_094_090.76 -> .round() = 1_094_091 (wrong)
+        // Single pass: 975_125 * 1.122 = 1_094_090.25 -> round_to_even = 1_094_090 (exact)
+        let mut sp = ScoreProcessor::new(1.10);
+        sp.maximum_combo_portion = 1.0;
+        sp.current_combo_portion = 1.0;
+        sp.maximum_accuracy_judgement_count = 1;
+        sp.current_accuracy_judgement_count = 1;
+        sp.current_bonus_portion = -24_875.0;
+        sp.statistics.push((HitResult::Great, 1));
+        sp.maximum_statistics.push((HitResult::Great, 1));
+
+        assert_eq!(sp.total_score_without_mods(), 975_125);
+        assert_eq!(sp.total_score(), 1_072_638);
+        assert_eq!((sp.total_score() as f64 * 1.02).round() as i64, 1_094_091);
+
+        sp.score_multiplier = 1.10 * 1.02;
+        assert_eq!(sp.total_score(), 1_094_090);
+        let expected_classic = round_to_even(
+            (1.0 * 1.0 * 32.57 + 100_000.0) * 1_094_090.0 / 1_000_000.0,
+        ) as i64;
+        assert_eq!(sp.classic_display_score(), expected_classic);
+    }
 }
