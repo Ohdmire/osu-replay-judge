@@ -1092,12 +1092,21 @@ impl Engine {
                     let head_judged = head_index_of(obj)
                         .map(|hi| self.runtime[obj_idx].nested_judged[hi])
                         .unwrap_or(true);
-                    (
-                        true,
-                        obj.stacked_position(),
-                        obj.radius,
-                        !head_judged && !self.runtime[obj_idx].judged,
-                    )
+                    // On osu!stable, a slider is a single hit object whose head hitbox
+                    // continues to intercept clicks (preventing input from falling through
+                    // to overlapping objects underneath) until the entire slider finishes
+                    // (`!self.runtime[obj_idx].judged`), even after the head itself has
+                    // already been hit or missed (`OsuModClassic.blockInputToObjectsUnderSliderHead`,
+                    // `TestSceneLegacyHitPolicy.TestInputDoesNotFallThroughOverlappingSliders`).
+                    // When `circle_hit_attempt_stable` is invoked on an already-judged head,
+                    // it returns early without re-judging or shaking, while `break` consumes
+                    // the click.
+                    let can_be_hit = if self.classic_note_lock {
+                        !self.runtime[obj_idx].judged
+                    } else {
+                        !head_judged && !self.runtime[obj_idx].judged
+                    };
+                    (true, obj.stacked_position(), obj.radius, can_be_hit)
                 }
                 ProcKind::Spinner { .. } => continue,
             };
@@ -2731,6 +2740,17 @@ mod tests {
         engine
     }
 
+    fn run_map_lazer_classic(osu_text: &str, frames: &[ReplayFrame]) -> Engine {
+        let map = beatmap::decode(osu_text).unwrap();
+        let mut mods = Mods::from_legacy(0, false).unwrap();
+        mods.apply_classic_settings(true, true, true);
+        let diff = crate::process::apply_difficulty_mods(map.difficulty, mods.hard_rock, mods.easy);
+        let processed = crate::process::process(&map, diff, mods.classic_slider_behaviour, mods.hard_rock);
+        let mut engine = Engine::new(processed, &mods);
+        engine.run(frames);
+        engine
+    }
+
     #[test]
     fn hit_windows_miss_window_is_400ms() {
         let w = HitWindows::from_od(8.0);
@@ -2838,7 +2858,7 @@ SliderTickRate:1
             ReplayFrame { time: 1300.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
             ReplayFrame { time: 1350.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
         ];
-        let engine = run_map(osu, 0, true, &frames);
+        let engine = run_map_lazer_classic(osu, &frames);
         let circle_ev = engine.timeline.iter().find(|e| e.object_index == 1 && e.label == "circle").unwrap();
         assert_eq!(circle_ev.result, HitResult::Great);
     }
@@ -2870,7 +2890,7 @@ SliderTickRate:1
             ReplayFrame { time: 1180.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
             ReplayFrame { time: 1200.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
         ];
-        let engine = run_map(osu, 0, true, &frames);
+        let engine = run_map_lazer_classic(osu, &frames);
         let circle_ev = engine.timeline.iter().find(|e| e.object_index == 1 && e.label == "circle").unwrap();
         assert_eq!(circle_ev.result, HitResult::Miss);
     }
@@ -2904,9 +2924,10 @@ SliderTickRate:1
             ReplayFrame { time: 1750.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
             ReplayFrame { time: 1780.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
         ];
-        let blocked = run_map(osu, 0, true, &frames_blocked);
+        let blocked = run_map_lazer_classic(osu, &frames_blocked);
         let circle_blocked = blocked.timeline.iter().find(|e| e.object_index == 1 && e.label == "circle").unwrap();
         assert_eq!(circle_blocked.result, HitResult::Miss);
+        assert!(circle_blocked.time > 1900.0, "click at 1750 must be blocked, got time {}", circle_blocked.time);
 
         let frames_unblocked = vec![
             ReplayFrame { time: 500.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
@@ -2915,9 +2936,93 @@ SliderTickRate:1
             ReplayFrame { time: 1900.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
             ReplayFrame { time: 1930.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
         ];
-        let unblocked = run_map(osu, 0, true, &frames_unblocked);
+        let unblocked = run_map_lazer_classic(osu, &frames_unblocked);
         let circle_unblocked = unblocked.timeline.iter().find(|e| e.object_index == 1 && e.label == "circle").unwrap();
         assert_eq!(circle_unblocked.result, HitResult::Great);
+    }
+
+    #[test]
+    fn stable_slider_head_blocks_overlapping_objects_until_slider_ends() {
+        // 1. Overlapping sliders (`TestInputDoesNotFallThroughOverlappingSliders`):
+        //    beat_length=1000, SV=1.4 -> 0.14 px/ms -> length 35 = 250ms.
+        //    Slider 0: 1000..1250 at (100, 50); Slider 1: 1250..1500 at (100, 80).
+        //    Midpoint (100, 65) hovers both (15px <= 36.48px). OD0 meh = 199.5ms.
+        //    Click at 1100 (-150ms vs Slider 1) must be eaten by active Slider 0!
+        let osu_sliders = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:0
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,1000,4,1,0,100,1,0
+[HitObjects]
+100,50,1000,2,0,L|135:50,1,35
+100,80,1250,2,0,L|135:80,1,35
+";
+        let frames_blocked = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 65.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1100.0, position: (100.0, 65.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1125.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1250.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
+        ];
+        let e_blocked = run_map(osu_sliders, 0, true, &frames_blocked);
+        let h0 = e_blocked.timeline.iter().find(|e| e.object_index == 0 && e.label == "head").unwrap();
+        let h1 = e_blocked.timeline.iter().find(|e| e.object_index == 1 && e.label == "head").unwrap();
+        assert_eq!(h0.result, HitResult::LargeTickHit);
+        assert_eq!(h1.result, HitResult::LargeTickMiss);
+        assert!(h1.time > 1400.0, "slider 1 head must miss via timeout, got {}", h1.time);
+
+        // 2. Once Slider 0 finishes (t=1250), input at t=1300 reaches Slider 1 head.
+        let frames_after_end = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 65.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1025.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1250.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1300.0, position: (100.0, 65.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1325.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
+        ];
+        let e_after = run_map(osu_sliders, 0, true, &frames_after_end);
+        let h1_after = e_after.timeline.iter().find(|e| e.object_index == 1 && e.label == "head").unwrap();
+        assert_eq!(h1_after.result, HitResult::LargeTickHit);
+        assert_eq!(h1_after.time, 1300.0);
+
+        // 3. Even after a slider head MISSED (at 1130), stable keeps blocking
+        //    overlapping objects underneath until the slider finishes (t=2000),
+        //    unlike lazer OsuModClassic's 101ms head_expired cutoff.
+        let osu_missed_head = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+200,200,1000,2,0,L|480:200,1,280
+210,200,1300,1,0,0:0:0:0:
+";
+        let frames_missed = vec![
+            ReplayFrame { time: 500.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1130.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1300.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1350.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+        ];
+        let e_missed = run_map(osu_missed_head, 0, true, &frames_missed);
+        let c1 = e_missed.timeline.iter().find(|e| e.object_index == 1 && e.label == "circle").unwrap();
+        assert_eq!(c1.result, HitResult::Miss);
+        assert!(c1.time > 1400.0, "click at 1300 must stay blocked in stable until slider end, got {}", c1.time);
     }
 
     #[test]

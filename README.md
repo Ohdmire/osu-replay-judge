@@ -55,7 +55,7 @@ src/
 
 ## 验证
 
-- **单元测试**：`osu-replay-judge`（`cargo test`）**22/22 passed**；`osu-parse` **77/77 passed**。
+- **单元测试**：`osu-replay-judge`（`cargo test`）**23/23 passed**；`osu-parse` **77/77 passed**。
 - **C# 原版逐事件对照**：通过本地 lazer 仓库的 `TestSceneReplayJudgeHarness` 无头驱动真实 `DrawableOsuRuleset` + `OsuScoreProcessor`，对 `client.realm` 中筛选出的 **167 组回放（283,863 个事件）** 逐事件比对：**167/167 判定结果、combo、分数、acc、UR 零差异**。
 
 详见 [TESTING.md](TESTING.md) 与 [COMPARISON.md](COMPARISON.md)。
