@@ -765,10 +765,33 @@ impl Engine {
                         reference
                     };
 
-                    let update_time = if next_frame < frames.len() && frames[next_frame].time <= proposed {
+                    let (update_time, consumed_range) = if next_frame < frames.len() && frames[next_frame].time <= proposed {
+                        let start = next_frame;
                         let t = frames[next_frame].time;
-                        next_frame += 1;
-                        t
+                        // Batch consecutive zero-delta (dt == 0) replay frames sharing the
+                        // exact same timestamp into a single simulation tick.
+                        //
+                        // Why this matters (fixes osu!lazer same-frame key-swap desync):
+                        // - In live osu!lazer gameplay, `OsuInputManager` dispatches all
+                        //   queued input events for the frame (e.g. rapid-trigger release
+                        //   of Left + press of Right: `(t, k=0)` then `(t, k=2)`) BEFORE
+                        //   `SliderInputManager.Update()` runs, so `Tracking` stays true
+                        //   and the follow circle stays expanded at 2.4x radius.
+                        // - `ReplayRecorder` writes each `OnReleased`/`OnPressed` as a
+                        //   separate `.osr` frame with `dt = 0`, while lazer's own
+                        //   `FramedReplayInputHandler` consumes only one frame per
+                        //   stability iteration — inserting a spurious mid-swap `Update()`
+                        //   with `PressedActions = []` that drops tracking and shrinks the
+                        //   follow circle back to 1.0x radius (e.g. score 8174143057).
+                        // - Batching only exact `dt == 0` frames applies every cursor move
+                        //   and button transition in order before running one object update
+                        //   pass at `t`, matching live gameplay (and `danser-go`'s
+                        //   `processLazer`) while preserving `FrameStabilityContainer`
+                        //   semantics for all distinct timestamps.
+                        while next_frame < frames.len() && frames[next_frame].time == t {
+                            next_frame += 1;
+                        }
+                        (t, Some(start..next_frame))
                     } else {
                         let frame_start = if next_frame == 0 {
                             f64::NEG_INFINITY
@@ -776,10 +799,10 @@ impl Engine {
                             frames[next_frame - 1].time
                         };
                         let frame_end = frames.get(next_frame).map(|f| f.time).unwrap_or(f64::INFINITY);
-                        proposed.min(frame_end).max(frame_start)
+                        (proposed.min(frame_end).max(frame_start), None)
                     };
 
-                    self.tick_at(frames, next_frame, update_time);
+                    self.tick_at(frames, next_frame, update_time, consumed_range);
                     manual = update_time;
 
                     // timeBehind == 0 -> stop catch-up for this game frame.
@@ -852,80 +875,93 @@ impl Engine {
     }
 
     /// Runs one update at `update_time`; `next_frame` is the index of the next
-    /// unconsumed replay frame (so `next_frame - 1` is the current one).
-    fn tick_at(&mut self, frames: &[ReplayFrame], next_frame: usize, update_time: f64) {
-        let frame_consumed = next_frame > 0
-            && frames[next_frame - 1].time == update_time
-            && next_frame > 0;
-
-        // Cursor at this time (interpolated between the current and next frame).
-        let cursor = if frames.is_empty() {
-            Vec2::new(OBJECT_RADIUS_CENTER.0, OBJECT_RADIUS_CENTER.1)
-        } else if frame_consumed {
-            let f = &frames[next_frame - 1];
-            Vec2::new(f.position.0, f.position.1)
+    /// unconsumed replay frame. When `consumed_range` is `Some(range)`, every
+    /// replay frame in `range` (one frame normally, or multiple consecutive
+    /// `dt == 0` frames sharing `update_time`) has its cursor and button
+    /// transitions applied in order before running a single object update pass.
+    fn tick_at(
+        &mut self,
+        frames: &[ReplayFrame],
+        next_frame: usize,
+        update_time: f64,
+        consumed_range: Option<std::ops::Range<usize>>,
+    ) {
+        if let Some(range) = consumed_range {
+            for f in &frames[range] {
+                self.apply_replay_input(
+                    update_time,
+                    Vec2::new(f.position.0, f.position.1),
+                    f.left,
+                    f.right,
+                );
+            }
         } else {
-            // Interpolate towards the next frame from the current one.
-            let start_idx = next_frame.saturating_sub(1);
-            let start = &frames[start_idx];
-            match frames.get(next_frame) {
-                Some(end) => {
-                    let span = end.time - start.time;
-                    if span <= 0.0 {
-                        Vec2::new(start.position.0, start.position.1)
-                    } else {
-                        Vec2::lerp(
-                            Vec2::new(start.position.0, start.position.1),
-                            Vec2::new(end.position.0, end.position.1),
-                            (update_time - start.time) / span,
-                        )
+            // Interpolate cursor towards the next frame from the current one.
+            self.cursor = if frames.is_empty() {
+                Vec2::new(OBJECT_RADIUS_CENTER.0, OBJECT_RADIUS_CENTER.1)
+            } else {
+                let start_idx = next_frame.saturating_sub(1);
+                let start = &frames[start_idx];
+                match frames.get(next_frame) {
+                    Some(end) => {
+                        let span = end.time - start.time;
+                        if span <= 0.0 {
+                            Vec2::new(start.position.0, start.position.1)
+                        } else {
+                            Vec2::lerp(
+                                Vec2::new(start.position.0, start.position.1),
+                                Vec2::new(end.position.0, end.position.1),
+                                (update_time - start.time) / span,
+                            )
+                        }
                     }
+                    None => Vec2::new(start.position.0, start.position.1),
                 }
-                None => Vec2::new(start.position.0, start.position.1),
-            }
-        };
+            };
+        }
 
-        let new_pressed = if frame_consumed {
-            let f = &frames[next_frame - 1];
-            let mut actions = Vec::new();
-            if f.left {
-                actions.push(Action::Left);
-            }
-            if f.right {
-                actions.push(Action::Right);
-            }
-            Some(actions)
-        } else {
-            None
-        };
-
-        self.tick(update_time, cursor, new_pressed);
+        self.tick_objects(update_time);
     }
 
-    fn tick(&mut self, t: f64, cursor: Vec2, new_pressed: Option<Vec<Action>>) {
+    /// Applies one replay frame's cursor position and button state transitions
+    /// (release before press, Left before Right) without running object updates.
+    /// Keeping input dispatch separate from [`Self::tick_objects`] lets
+    /// consecutive `dt == 0` frames finish switching keys before
+    /// `SliderInputManager.Update()` checks whether tracking dropped.
+    fn apply_replay_input(&mut self, t: f64, cursor: Vec2, left: bool, right: bool) {
         // In osu!lazer, `OsuFramedReplayInputHandler` applies `MousePositionAbsoluteInput`
         // directly to `OsuInputManager` (bypassing `AllowUserCursorMovement`) before
         // `OnPressed`, and `OsuModAutopilot.Update` then overrides the cursor in
         // `Playfield.Update()` before object updates.
         self.cursor = cursor;
 
-        if let Some(new_pressed) = new_pressed {
-            if !(self.relax && self.is_legacy_replay) {
-                // Release unpressed actions first, then apply each newly pressed
-                // action one by one in action order (left before right) so
-                // simultaneous presses expose only the active key to `OnPressed`
-                // handlers (`ReplayState<OsuAction>.Apply`).
-                self.pressed.retain(|a| new_pressed.contains(a));
-
-                for action in [Action::Left, Action::Right] {
-                    if new_pressed.contains(&action) && !self.pressed.contains(&action) {
-                        self.pressed.push(action);
-                        self.dispatch_press(t, action);
-                    }
-                }
-            }
+        if self.relax && self.is_legacy_replay {
+            return;
         }
 
+        let mut new_pressed = Vec::new();
+        if left {
+            new_pressed.push(Action::Left);
+        }
+        if right {
+            new_pressed.push(Action::Right);
+        }
+
+        // Release unpressed actions first, then apply each newly pressed action
+        // one by one in action order (left before right) so simultaneous presses
+        // expose only the active key to `OnPressed` handlers
+        // (`ReplayState<OsuAction>.Apply`).
+        self.pressed.retain(|a| new_pressed.contains(a));
+
+        for action in [Action::Left, Action::Right] {
+            if new_pressed.contains(&action) && !self.pressed.contains(&action) {
+                self.pressed.push(action);
+                self.dispatch_press(t, action);
+            }
+        }
+    }
+
+    fn tick_objects(&mut self, t: f64) {
         // Playfield.Update() runs after OsuInputManager and before HitObjectContainer children.
         if self.autopilot {
             self.update_autopilot(t);
@@ -3372,5 +3408,43 @@ SliderTickRate:1
         assert_eq!(e.score.get_count(HitResult::Ok), 1);
         assert_eq!(e.score.get_count(HitResult::SmallTickMiss), 1);
         assert_eq!(e.score.highest_combo, 1);
+    }
+
+    #[test]
+    fn lazer_zero_delta_key_swap_preserves_slider_tracking() {
+        // CS 4.5 -> 1.0r = 34.24px, expanded follow circle 2.4r = 82.18px.
+        // At t = 1250ms, slider ball is at (170, 100); cursor at (170, 150) is
+        // 50px away (outside 1.0r, inside 2.4r). A same-timestamp (dt == 0)
+        // Left-release + Right-press swap must keep tracking alive and hit the
+        // slider tail, matching live osu!lazer gameplay (reproduces score 8174143057).
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4.5
+OverallDifficulty:9
+ApproachRate:9.5
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|240:100,1,140
+";
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1100.0, position: (140.0, 120.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1240.0, position: (170.0, 150.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1250.0, position: (170.0, 150.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1250.0, position: (170.0, 150.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1350.0, position: (200.0, 140.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1520.0, position: (240.0, 100.0), left: false, right: true, smoke: false },
+        ];
+        let e = run_map(osu, 0, false, &frames);
+        assert_eq!(e.score.get_count(HitResult::SliderTailHit), 1);
+        assert_eq!(e.score.highest_combo, 2);
     }
 }
