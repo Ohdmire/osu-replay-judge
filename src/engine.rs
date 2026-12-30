@@ -202,10 +202,30 @@ struct SpinnerRuntime {
     last_report_time: f64,
     completed_full_spins: i32,
     next_tick: usize,
+    // osu!stable (`danser-go` `Spinner.processStable`) fields
+    stable_requirement: i64,
+    stable_max_accel: f64,
+    stable_last_angle: f64,
+    stable_updated_before: bool,
+    stable_frame_variance: f64,
+    stable_theoretical_vel: f64,
+    stable_current_vel: f64,
+    stable_zero_count: i64,
+    stable_rotation_count_fd: f64,
+    stable_rotation_count_f: f32,
+    stable_rotation_count: i64,
+    stable_last_rotation_count: i64,
+    stable_scoring_rotation_count: i64,
+    stable_rpm: f64,
+    stable_visual_total_rotation: Option<f32>,
 }
 
 impl SpinnerRuntime {
-    fn new() -> SpinnerRuntime {
+    fn new(start_time: f64, end_time: f64, od: f64) -> SpinnerRuntime {
+        let spinner_time = end_time.trunc() as i64 - start_time.trunc() as i64;
+        let spinner_ratio = crate::health::difficulty_range(od, 3.0, 5.0, 7.5);
+        let stable_requirement = (spinner_time as f64 / 1000.0 * spinner_ratio) as i64;
+        let stable_max_accel = 0.00008 + ((5000.0 - spinner_time as f64) / 1000.0 / 2000.0).max(0.0);
         SpinnerRuntime {
             judged: false,
             result: None,
@@ -222,6 +242,21 @@ impl SpinnerRuntime {
             last_report_time: f64::NEG_INFINITY,
             completed_full_spins: 0,
             next_tick: 0,
+            stable_requirement,
+            stable_max_accel,
+            stable_last_angle: 0.0,
+            stable_updated_before: false,
+            stable_frame_variance: SIXTY_FRAME_TIME,
+            stable_theoretical_vel: 0.0,
+            stable_current_vel: 0.0,
+            stable_zero_count: 0,
+            stable_rotation_count_fd: 0.0,
+            stable_rotation_count_f: 0.0,
+            stable_rotation_count: 0,
+            stable_last_rotation_count: 0,
+            stable_scoring_rotation_count: 0,
+            stable_rpm: 0.0,
+            stable_visual_total_rotation: None,
         }
     }
 
@@ -230,6 +265,9 @@ impl SpinnerRuntime {
     }
 
     fn total_rotation(&self) -> f32 {
+        if let Some(v) = self.stable_visual_total_rotation {
+            return v;
+        }
         360.0 * self.completed_spins as f32 + self.current_spin_max_rotation
     }
 
@@ -281,6 +319,16 @@ pub struct Engine {
     relax: bool,
     relax_perfect_timing: bool,
     is_legacy_replay: bool,
+    half_time: bool,
+    old_spinner_scoring: bool,
+    old_post_handling: bool,
+    base_hp: f32,
+    base_od: f32,
+    base_cs: f32,
+    mod_mult_v1: f64,
+    stable_hit300: i64,
+    stable_hit100: i64,
+    stable_hit50: i64,
     autopilot: bool,
     autoplay: bool,
     rate: f64,
@@ -305,6 +353,7 @@ pub struct Engine {
     cursor: Vec2,
     pressed: Vec<Action>,
     prev_tick_time: Option<f64>,
+    stable_last_frame_time: Option<f64>,
     stable_keys: StableKeyState,
     relax_state: RelaxRuntime,
     autopilot_frames: Vec<ReplayFrame>,
@@ -416,7 +465,9 @@ impl Engine {
                 container_order,
                 slider: SliderRuntime::default(),
                 spinner: match &obj.kind {
-                    ProcKind::Spinner { .. } => Some(SpinnerRuntime::new()),
+                    ProcKind::Spinner { .. } => {
+                        Some(SpinnerRuntime::new(obj.start_time, obj.end_time, beatmap.difficulty.od as f64))
+                    }
                     _ => None,
                 },
             });
@@ -461,10 +512,27 @@ impl Engine {
             Vec::new()
         };
 
+        let (base_hp, base_od, base_cs) = if mods.easy {
+            (beatmap.difficulty.hp * 2.0, beatmap.difficulty.od * 2.0, beatmap.difficulty.cs * 2.0)
+        } else if mods.hard_rock {
+            (
+                (beatmap.difficulty.hp / 1.4).min(10.0),
+                (beatmap.difficulty.od / 1.4).min(10.0),
+                (beatmap.difficulty.cs / 1.3).min(10.0),
+            )
+        } else {
+            (beatmap.difficulty.hp, beatmap.difficulty.od, beatmap.difficulty.cs)
+        };
+        let od_f64 = beatmap.difficulty.od as f64;
+        let stable_hit300 = crate::beatmap::difficulty_range(od_f64, 80.0, 50.0, 20.0) as i64;
+        let stable_hit100 = crate::beatmap::difficulty_range(od_f64, 140.0, 100.0, 60.0) as i64;
+        let stable_hit50 = crate::beatmap::difficulty_range(od_f64, 200.0, 150.0, 100.0) as i64;
+        let mod_mult_v1 = crate::score::mod_multiplier_v1(mods);
+
         Engine {
             objects: beatmap.objects,
             windows,
-            od: beatmap.difficulty.od as f64,
+            od: od_f64,
             classic_note_lock: mods.classic_note_lock,
             classic_slider_behaviour: mods.classic_slider_behaviour,
             classic_health: mods.classic_health,
@@ -472,6 +540,16 @@ impl Engine {
             relax: mods.relax,
             relax_perfect_timing: mods.relax_perfect_timing,
             is_legacy_replay: mods.classic,
+            half_time: mods.half_time,
+            old_spinner_scoring: false,
+            old_post_handling: false,
+            base_hp,
+            base_od,
+            base_cs,
+            mod_mult_v1,
+            stable_hit300,
+            stable_hit100,
+            stable_hit50,
             autopilot: mods.autopilot,
             autoplay: mods.autoplay,
             rate: mods.rate,
@@ -485,6 +563,7 @@ impl Engine {
             cursor: Vec2::new(256.0, 192.0),
             pressed: Vec::new(),
             prev_tick_time: None,
+            stable_last_frame_time: None,
             stable_keys: StableKeyState::default(),
             relax_state: RelaxRuntime::default(),
             autopilot_frames,
@@ -511,6 +590,57 @@ impl Engine {
         &self.kiai_ranges
     }
 
+    /// Sets the osu! client version from the `.osr` header.
+    /// Only applies when `is_legacy_replay` is true (stays isolated from Lazer `OsuModClassic`).
+    /// - Pre-`20190510`: legacy spinner scoring thresholds and full passive drain during spinners.
+    /// - Pre-`20190506`: run `UpdatePostFor` on intermediate ms between replay frames.
+    pub fn set_legacy_replay_version(&mut self, version: i32) {
+        self.old_spinner_scoring = self.is_legacy_replay && version > 0 && version < 20190510;
+        self.old_post_handling = self.is_legacy_replay && version > 0 && version < 20190506;
+    }
+
+    /// Sets the unmodded `.osu` HP/OD/CS used by osu!stable ScoreV1's
+    /// difficulty multiplier (critical when HR clamps modded values to 10.0).
+    pub fn set_base_difficulty(&mut self, hp: f32, od: f32, cs: f32) {
+        self.base_hp = hp;
+        self.base_od = od;
+        self.base_cs = cs;
+    }
+
+    fn score_multiplier_v1(&self) -> f64 {
+        let (first_start, last_end) = match (self.objects.first(), self.objects.last()) {
+            (Some(f), Some(l)) => (f.start_time, l.end_time),
+            _ => return 1.0,
+        };
+        let pauses: i64 = self.breaks.iter().map(|&(s, e)| (e - s) as i64).sum();
+        let drain_time = ((last_end as i64 - first_start as i64 - pauses) / 1000) as f32;
+        let obj_factor = if drain_time > 0.0 {
+            (self.objects.len() as f32 / drain_time * 8.0).clamp(0.0, 16.0)
+        } else {
+            16.0
+        };
+        crate::score::round_to_even(
+            (self.base_hp as f64 + self.base_od as f64 + self.base_cs as f64 + obj_factor as f64)
+                / 38.0
+                * 5.0,
+        )
+    }
+
+    fn stable_result_for(&self, time_offset: f64) -> HitResult {
+        let d = time_offset.abs() as i64;
+        if d < self.stable_hit300 {
+            HitResult::Great
+        } else if d < self.stable_hit100 {
+            HitResult::Ok
+        } else if d < self.stable_hit50 {
+            HitResult::Meh
+        } else if d < 400 {
+            HitResult::Miss
+        } else {
+            HitResult::None
+        }
+    }
+
     /// The OD hit windows (great/ok/meh, ms) used for this run.
     pub fn windows(&self) -> HitWindows {
         self.windows
@@ -526,10 +656,12 @@ impl Engine {
     }
 
     /// Accuracy for display/timeline: uses osu!stable basic-judgement
-    /// accuracy (`300/100/50/miss`) when `classic_slider_behaviour` is active,
-    /// and lazer's `ScoreProcessor::accuracy()` otherwise.
+    /// accuracy (`300/100/50/miss`) ONLY for real stable replays
+    /// (`is_legacy_replay && classic_slider_behaviour`), keeping lazer's
+    /// weighted `ScoreProcessor::accuracy()` for lazer replays (including
+    /// lazer `OsuModClassic`).
     pub fn display_accuracy(&self) -> f64 {
-        if self.classic_slider_behaviour {
+        if self.is_legacy_replay && self.classic_slider_behaviour {
             self.score.classic_accuracy()
         } else {
             self.score.accuracy()
@@ -620,7 +752,7 @@ impl Engine {
         nested_idx: Option<usize>,
         result: HitResult,
     ) -> Option<bool> {
-        if !self.classic_slider_behaviour {
+        if !self.is_legacy_replay || !self.classic_slider_behaviour {
             return None;
         }
         match (&self.objects[obj_idx].kind, nested_idx) {
@@ -672,6 +804,10 @@ impl Engine {
 
     pub fn run(&mut self, frames: &[ReplayFrame]) {
         self.simulate_autoplay();
+        if self.is_legacy_replay {
+            self.score
+                .configure_score_v1(self.score_multiplier_v1(), self.mod_mult_v1);
+        }
 
         let generated_auto;
         let frames = if self.autoplay && frames.is_empty() {
@@ -740,13 +876,26 @@ impl Engine {
                 if next_frame < frames.len() {
                     while next_frame < frames.len() && frames[next_frame].time <= reference.floor() {
                         let f = &frames[next_frame];
+                        let f_time = f.time.trunc();
+                        let next_time = frames.get(next_frame + 1).map(|nf| nf.time.trunc());
                         next_frame += 1;
                         self.tick_stable_frame(
-                            f.time.trunc(),
+                            f_time,
                             Vec2::new(f.position.0, f.position.1),
                             f.left,
                             f.right,
                         );
+                        // Pre-20190506 replays settle object ends on every ms until the next frame
+                        // (`danser-go` `rcontroller.go:572-579`).
+                        if self.old_post_handling {
+                            if let Some(nt) = next_time {
+                                let start_ms = f_time as i64 + 1;
+                                let end_ms = nt as i64;
+                                for local_ms in start_ms..end_ms {
+                                    self.run_stable_post(local_ms as f64);
+                                }
+                            }
+                        }
                     }
                 } else {
                     let last_cursor = frames
@@ -1014,12 +1163,9 @@ impl Engine {
             self.pressed.push(Action::Right);
         }
 
-        // Phase 1: UpdateClickFor
-        if left_cond {
-            self.dispatch_press_stable(t, Action::Left);
-        }
-        if right_cond {
-            self.dispatch_press_stable(t, Action::Right);
+        // Phase 1: UpdateClickFor (`danser-go` single pass over both edges)
+        if left_cond || right_cond {
+            self.dispatch_clicks_stable(t, left_cond, right_cond);
         }
 
         self.stable_keys.prev_left = left;
@@ -1042,12 +1188,21 @@ impl Engine {
                         self.slider_update_normal_stable(obj_idx, t);
                     }
                 }
-                ProcKind::Spinner { .. } => self.spinner_update(obj_idx, t),
+                ProcKind::Spinner { .. } => self.spinner_update_stable(obj_idx, t),
                 ProcKind::Circle => {}
             }
         }
 
         // Phase 3: UpdatePostFor
+        self.run_stable_post(t);
+
+        self.stable_last_frame_time = Some(t);
+        self.prev_tick_time = Some(t);
+    }
+
+    fn run_stable_post(&mut self, t: f64) {
+        let t_i = t as i64;
+        let order = self.input_order.clone();
         for &obj_idx in &order {
             if t < self.objects[obj_idx].start_time - self.objects[obj_idx].time_preempt {
                 continue;
@@ -1055,8 +1210,9 @@ impl Engine {
             match &self.objects[obj_idx].kind {
                 ProcKind::Circle => {
                     if !self.runtime[obj_idx].judged {
-                        let time_offset = t - self.objects[obj_idx].start_time.trunc();
-                        if !self.windows.can_be_hit(time_offset) {
+                        let start_i = self.objects[obj_idx].start_time.trunc() as i64;
+                        if t_i > start_i + self.stable_hit50 {
+                            let time_offset = t - start_i as f64;
                             let judgement = Judgement { max_result: HitResult::Great };
                             let result = judgement.min_result();
                             self.runtime[obj_idx].judged = true;
@@ -1066,130 +1222,179 @@ impl Engine {
                     }
                 }
                 ProcKind::Slider { .. } => self.slider_update_post_stable(obj_idx, t),
-                ProcKind::Spinner { .. } => {}
+                ProcKind::Spinner { .. } => self.spinner_update_post_stable(obj_idx, t),
+            }
+        }
+    }
+
+    /// Active objects matching `danser-go`'s `OsuRuleSet.processed`:
+    /// entered by preempt time and not yet completely removed by `UpdatePost`.
+    fn alive_stable(&self, t: f64) -> Vec<usize> {
+        self.input_order
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let obj = &self.objects[i];
+                if t < obj.start_time - obj.time_preempt {
+                    return false;
+                }
+                match &obj.kind {
+                    ProcKind::Slider { .. } => {
+                        let head_judged = head_index_of(obj)
+                            .map(|hi| self.runtime[i].nested_judged[hi])
+                            .unwrap_or(true);
+                        !self.runtime[i].judged || !head_judged
+                    }
+                    _ => !self.runtime[i].judged,
+                }
+            })
+            .collect()
+    }
+
+    /// Strict port of `danser-go`'s `OsuRuleSet.CanBeHitStable` + `CanBeHit`
+    /// (`app/rulesets/osu/ruleset.go:648-692`).
+    fn can_be_hit_stable(&self, obj_idx: usize, is_circle: bool, t: f64) -> ClickAction {
+        let processed = self.alive_stable(t);
+
+        if is_circle {
+            if let Some(index) = processed.iter().position(|&i| i == obj_idx) {
+                if index > 0 {
+                    let prev = processed[index - 1];
+                    if self.objects[prev].stack_height > 0 && !self.runtime[prev].judged {
+                        return ClickAction::Ignore;
+                    }
+                }
             }
         }
 
-        self.prev_tick_time = Some(t);
+        let target_start = self.objects[obj_idx].start_time;
+        for &g in &processed {
+            if !self.runtime[g].judged {
+                if g != obj_idx {
+                    if self.objects[g].end_time + 3.0 < target_start {
+                        return ClickAction::Shake;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let hit_range = if self.autopilot {
+            MISS_WINDOW - 200.0
+        } else {
+            MISS_WINDOW
+        };
+        if (t - target_start.trunc()).abs() >= hit_range {
+            ClickAction::Shake
+        } else {
+            ClickAction::Hit
+        }
     }
 
-    fn dispatch_press_stable(&mut self, t: f64, action: Action) {
-        self.presses.push((t, self.cursor));
-        for obj_idx in self.input_order.clone() {
-            let obj = &self.objects[obj_idx];
-            if t < obj.start_time - obj.time_preempt {
-                continue;
+    fn dispatch_clicks_stable(&mut self, t: f64, left_cond: bool, right_cond: bool) {
+        if left_cond {
+            self.presses.push((t, self.cursor));
+        }
+        if right_cond {
+            self.presses.push((t, self.cursor));
+        }
+
+        let mut left_cond_e = left_cond;
+        let mut right_cond_e = right_cond;
+
+        for obj_idx in self.alive_stable(t) {
+            if !left_cond_e && !right_cond_e {
+                break;
             }
 
-            let (is_head, receptor_pos, radius, can_be_hit) = match &obj.kind {
-                ProcKind::Circle => (
-                    false,
-                    obj.stacked_position(),
-                    obj.radius,
-                    !self.runtime[obj_idx].judged,
-                ),
-                ProcKind::Slider { .. } => {
-                    let head_judged = head_index_of(obj)
-                        .map(|hi| self.runtime[obj_idx].nested_judged[hi])
-                        .unwrap_or(true);
-                    // On osu!stable, a slider is a single hit object whose head hitbox
-                    // continues to intercept clicks (preventing input from falling through
-                    // to overlapping objects underneath) until the entire slider finishes
-                    // (`!self.runtime[obj_idx].judged`), even after the head itself has
-                    // already been hit or missed (`OsuModClassic.blockInputToObjectsUnderSliderHead`,
-                    // `TestSceneLegacyHitPolicy.TestInputDoesNotFallThroughOverlappingSliders`).
-                    // When `circle_hit_attempt_stable` is invoked on an already-judged head,
-                    // it returns early without re-judging or shaking, while `break` consumes
-                    // the click.
-                    let can_be_hit = if self.classic_note_lock {
-                        !self.runtime[obj_idx].judged
+            let obj = &self.objects[obj_idx];
+            match &obj.kind {
+                ProcKind::Circle => {
+                    if self.runtime[obj_idx].judged {
+                        continue;
+                    }
+                    let hovered = Vec2::distance(self.cursor, obj.stacked_position()) <= obj.radius;
+                    if !hovered {
+                        continue;
+                    }
+
+                    let click_action = self.can_be_hit_stable(obj_idx, true, t);
+                    if click_action == ClickAction::Hit {
+                        let time_offset = t - obj.start_time.trunc();
+                        let result = self.stable_result_for(time_offset);
+                        if result != HitResult::None {
+                            if left_cond_e {
+                                left_cond_e = false;
+                            } else {
+                                right_cond_e = false;
+                            }
+                            let max_judgement = Judgement { max_result: HitResult::Great };
+                            self.runtime[obj_idx].judged = true;
+                            self.runtime[obj_idx].result = Some(result);
+                            self.apply_score(obj_idx, None, max_judgement, result, t, time_offset, true, "circle");
+                        }
                     } else {
-                        !head_judged && !self.runtime[obj_idx].judged
+                        // Notelock / shake consumes BOTH pending key edges (`danser-go` `circle.go`).
+                        if click_action == ClickAction::Shake {
+                            self.shakes.push(ShakeEvent { time: t, object_index: obj_idx, is_head: false });
+                        }
+                        break;
+                    }
+                }
+                ProcKind::Slider { .. } => {
+                    // Exact `danser-go` `slider.go:121`: `clicked && !state.isStartHit && !state.isHit`.
+                    if self.runtime[obj_idx].judged {
+                        continue;
+                    }
+                    let head_idx = match head_index_of(obj) {
+                        Some(hi) => hi,
+                        None => continue,
                     };
-                    (true, obj.stacked_position(), obj.radius, can_be_hit)
+                    if self.runtime[obj_idx].nested_judged[head_idx] {
+                        continue;
+                    }
+                    let hovered = Vec2::distance(self.cursor, obj.stacked_position()) <= obj.radius;
+                    if !hovered {
+                        continue;
+                    }
+
+                    let click_action = self.can_be_hit_stable(obj_idx, false, t);
+                    if click_action == ClickAction::Hit {
+                        let start_time = head_start(obj).trunc();
+                        let time_offset = t - start_time;
+                        let base = self.stable_result_for(time_offset);
+                        if base != HitResult::None {
+                            let action = if left_cond_e {
+                                left_cond_e = false;
+                                Action::Left
+                            } else {
+                                right_cond_e = false;
+                                Action::Right
+                            };
+                            let result = if hit_result_ext::is_hit(base) {
+                                HitResult::LargeTickHit
+                            } else {
+                                HitResult::LargeTickMiss
+                            };
+                            let down_button = if action == Action::Left { 1 } else { 2 };
+                            self.runtime[obj_idx].slider.stable_down_button = down_button;
+                            if self.runtime[obj_idx].slider.head_hit_action.is_none() {
+                                self.runtime[obj_idx].slider.head_hit_action = Some(action);
+                            }
+                            let max_judgement = Judgement { max_result: HitResult::LargeTickHit };
+                            self.set_nested_result(obj_idx, head_idx, result, t, max_judgement, true, "head");
+                        }
+                    } else {
+                        // Notelock / shake consumes BOTH pending key edges (`danser-go` `slider.go`).
+                        if click_action == ClickAction::Shake {
+                            self.shakes.push(ShakeEvent { time: t, object_index: obj_idx, is_head: true });
+                        }
+                        break;
+                    }
                 }
                 ProcKind::Spinner { .. } => continue,
-            };
-
-            if !can_be_hit {
-                continue;
             }
-
-            let hovered = Vec2::distance(self.cursor, receptor_pos) <= radius;
-            if !hovered {
-                continue;
-            }
-
-            self.circle_hit_attempt_stable(obj_idx, is_head, t, action);
-            break;
-        }
-    }
-
-    fn circle_hit_attempt_stable(&mut self, obj_idx: usize, is_head: bool, t: f64, action: Action) {
-        if is_head {
-            let head_idx = head_index_of(&self.objects[obj_idx]).unwrap();
-            if self.runtime[obj_idx].nested_judged[head_idx] {
-                return;
-            }
-        } else if self.runtime[obj_idx].judged {
-            return;
-        }
-
-        let start_time = if is_head {
-            head_start(&self.objects[obj_idx]).trunc()
-        } else {
-            self.objects[obj_idx].start_time.trunc()
-        };
-        let time_offset = t - start_time;
-
-        let result = if is_head {
-            let base = self.windows.result_for(time_offset);
-            if hit_result_ext::is_hit(base) {
-                HitResult::LargeTickHit
-            } else {
-                HitResult::LargeTickMiss
-            }
-        } else {
-            self.windows.result_for(time_offset)
-        };
-
-        let click_action = self.legacy_check_hittable(obj_idx, is_head, t, result);
-        if result == HitResult::None || click_action != ClickAction::Hit {
-            if click_action == ClickAction::Shake {
-                self.shakes.push(ShakeEvent { time: t, object_index: obj_idx, is_head });
-            }
-            return;
-        }
-
-        let max_judgement = if is_head {
-            Judgement { max_result: HitResult::LargeTickHit }
-        } else {
-            Judgement { max_result: HitResult::Great }
-        };
-
-        if is_head {
-            let down_button = if self.stable_keys.left_cond {
-                1
-            } else if self.stable_keys.right_cond {
-                2
-            } else if self.stable_keys.mouse_down_button != 0 {
-                self.stable_keys.mouse_down_button
-            } else if action == Action::Left {
-                1
-            } else {
-                2
-            };
-            self.runtime[obj_idx].slider.stable_down_button = down_button;
-            if self.runtime[obj_idx].slider.head_hit_action.is_none() {
-                self.runtime[obj_idx].slider.head_hit_action = Some(action);
-            }
-
-            let head_idx = head_index_of(&self.objects[obj_idx]).unwrap();
-            self.set_nested_result(obj_idx, head_idx, result, t, max_judgement, true, "head");
-        } else {
-            self.runtime[obj_idx].judged = true;
-            self.runtime[obj_idx].result = Some(result);
-            self.apply_score(obj_idx, None, max_judgement, result, t, time_offset, true, "circle");
         }
     }
 
@@ -1256,21 +1461,21 @@ impl Engine {
             self.runtime[obj_idx].slider.tracking_events.push((t, true));
         }
 
-        // `processTicksStable`: evaluate passed unjudged non-head nested points once.
-        let passed_points: Vec<(usize, f64)> = {
+        // `processTicksStable`: evaluate at most ONE passed unjudged non-head
+        // nested point per replay frame (`danser-go` `slider.go:324-354`).
+        let next_passed_point: Option<(usize, f64)> = {
             let obj = &self.objects[obj_idx];
             nested_of(obj)
                 .iter()
                 .enumerate()
                 .filter(|&(i, n)| n.kind != NestedKind::Head && !self.runtime[obj_idx].nested_judged[i])
-                .filter_map(|(i, n)| {
+                .find_map(|(i, n)| {
                     let pt = stable_nested_point_time(obj, n);
                     if pt <= t { Some((i, pt)) } else { None }
                 })
-                .collect()
         };
 
-        for (n_idx, point_time) in passed_points {
+        if let Some((n_idx, point_time)) = next_passed_point {
             let slide_ok = self.runtime[obj_idx]
                 .slider
                 .slide_start
@@ -1303,28 +1508,34 @@ impl Engine {
             }
         }
 
-        // `Slider.processHeadMiss`
+        let start_i = self.objects[obj_idx].start_time.trunc() as i64;
+        let end_i = self.objects[obj_idx].end_time.trunc() as i64;
+        let t_i = t as i64;
+
+        // `Slider.processHeadMiss` (`danser-go` `slider.go:425-451`):
+        // Runs even AFTER `self.runtime[obj_idx].judged` is true so ultra-short
+        // sliders (`end < start + Hit50`) emit the delayed head miss and combo reset
+        // once `t > start_i + stable_hit50`.
         if let Some(head_idx) = head_index_of(&self.objects[obj_idx]) {
-            if !self.runtime[obj_idx].nested_judged[head_idx] && !self.runtime[obj_idx].judged {
-                let time_offset = t - self.objects[obj_idx].start_time.trunc();
-                if !self.windows.can_be_hit(time_offset) {
-                    let (judgement, has_windows) = self.judgement_for(obj_idx, Some(head_idx));
-                    let result = judgement.min_result();
-                    self.set_nested_result(obj_idx, head_idx, result, t, judgement, has_windows, "head");
-                }
+            if !self.runtime[obj_idx].nested_judged[head_idx] && t_i > start_i + self.stable_hit50 {
+                let (judgement, has_windows) = self.judgement_for(obj_idx, Some(head_idx));
+                let result = judgement.min_result();
+                self.set_nested_result(obj_idx, head_idx, result, t, judgement, has_windows, "head");
+                let sk = &self.stable_keys;
+                self.runtime[obj_idx].slider.stable_down_button = if sk.left_cond {
+                    1
+                } else if sk.right_cond {
+                    2
+                } else {
+                    sk.mouse_down_button
+                };
             }
         }
 
-        // `Slider.UpdatePostFor` body settlement
-        if !self.runtime[obj_idx].judged && t >= self.objects[obj_idx].end_time.trunc() {
-            if let Some(head_idx) = head_index_of(&self.objects[obj_idx]) {
-                if !self.runtime[obj_idx].nested_judged[head_idx] {
-                    // Very short slider ended before head miss window expired:
-                    // arm head as unhit without emitting a post-end miss reset.
-                    self.runtime[obj_idx].nested_judged[head_idx] = true;
-                }
-            }
-
+        // `Slider.UpdatePostFor` body settlement (`danser-go` `slider.go:370-423`).
+        // Intentionally leaves an unhit head's `nested_judged` false so `processHeadMiss`
+        // fires later when `t_i > start_i + stable_hit50`.
+        if !self.runtime[obj_idx].judged && t_i >= end_i {
             let (judgement, has_windows) = self.judgement_for(obj_idx, None);
             let nested_len = self.runtime[obj_idx].nested_judged.len();
             let hit_ticks = self.runtime[obj_idx]
@@ -2110,6 +2321,208 @@ impl Engine {
         self.runtime[obj_idx].spinner = Some(rt);
     }
 
+    /// osu!stable spinner physics and bonus tick emission (ported from
+    /// `danser-go` `app/rulesets/osu/spinner.go`: `Spinner.processStable`).
+    fn spinner_update_stable(&mut self, obj_idx: usize, t: f64) {
+        let start_i = self.objects[obj_idx].start_time.trunc();
+        let end_i = self.objects[obj_idx].end_time.trunc();
+
+        let mut rt = self.runtime[obj_idx]
+            .spinner
+            .take()
+            .expect("spinner runtime");
+
+        if !rt.judged && t > start_i && t < end_i {
+            let time_diff = match self.stable_last_frame_time {
+                Some(prev) if prev != 0.0 => t - prev,
+                _ => SIXTY_FRAME_TIME,
+            };
+            let rate = if self.rate > 0.0 { self.rate } else { 1.0 };
+            let max_accel_this_frame = (rt.stable_max_accel * time_diff) / rate;
+
+            if self.spun_out || self.autopilot {
+                rt.stable_current_vel = 0.03;
+            } else if rt.stable_theoretical_vel > rt.stable_current_vel {
+                let accel = if rt.stable_current_vel < 0.0 && self.relax {
+                    max_accel_this_frame / 4.0
+                } else {
+                    max_accel_this_frame
+                };
+                rt.stable_current_vel += (rt.stable_theoretical_vel - rt.stable_current_vel).min(accel);
+            } else {
+                let accel = if rt.stable_current_vel > 0.0 && self.relax {
+                    -max_accel_this_frame / 4.0
+                } else {
+                    -max_accel_this_frame
+                };
+                rt.stable_current_vel += (rt.stable_theoretical_vel - rt.stable_current_vel).max(accel);
+            }
+            rt.stable_current_vel = rt.stable_current_vel.clamp(-0.05, 0.05);
+
+            let decay1 = 0.9f64.powf(time_diff / SIXTY_FRAME_TIME);
+            rt.stable_rpm = rt.stable_rpm * decay1
+                + (1.0 - decay1) * (rt.stable_current_vel.abs() * 1000.0) / (std::f64::consts::PI * 2.0) * 60.0;
+
+            let dx = self.cursor.x as f64 - OBJECT_RADIUS_CENTER.0 as f64;
+            let dy = self.cursor.y as f64 - OBJECT_RADIUS_CENTER.1 as f64;
+            let mouse_angle = dy.atan2(dx);
+
+            if !self.old_spinner_scoring && !rt.stable_updated_before {
+                rt.stable_last_angle = mouse_angle;
+                rt.stable_updated_before = true;
+            }
+
+            let mut angle_diff = mouse_angle - rt.stable_last_angle;
+            if angle_diff < -std::f64::consts::PI {
+                angle_diff += 2.0 * std::f64::consts::PI;
+            } else if rt.stable_last_angle - mouse_angle < -std::f64::consts::PI {
+                angle_diff = (-2.0 * std::f64::consts::PI) - rt.stable_last_angle + mouse_angle;
+            }
+
+            let decay = 0.999f64.powf(time_diff);
+            rt.stable_frame_variance = decay * rt.stable_frame_variance + (1.0 - decay) * time_diff;
+
+            if angle_diff == 0.0 {
+                rt.stable_zero_count += 1;
+                if rt.stable_zero_count < 2 {
+                    rt.stable_theoretical_vel /= 3.0;
+                } else {
+                    rt.stable_theoretical_vel = 0.0;
+                }
+            } else {
+                rt.stable_zero_count = 0;
+                if !self.stable_keys.game_down_state && !self.relax {
+                    angle_diff = 0.0;
+                }
+                if angle_diff.abs() < std::f64::consts::PI {
+                    if rt.stable_frame_variance / rate > SIXTY_FRAME_TIME * 1.04 {
+                        if time_diff > 0.0 {
+                            rt.stable_theoretical_vel = angle_diff / (time_diff / rate);
+                        } else {
+                            rt.stable_theoretical_vel = 0.0;
+                        }
+                    } else {
+                        rt.stable_theoretical_vel = angle_diff / SIXTY_FRAME_TIME;
+                    }
+                } else {
+                    rt.stable_theoretical_vel = 0.0;
+                }
+            }
+
+            rt.stable_last_angle = mouse_angle;
+
+            let rotation_addition = rt.stable_current_vel * time_diff;
+            rt.stable_rotation_count_fd += rotation_addition;
+            rt.stable_rotation_count_f +=
+                ((rotation_addition as f32).abs() as f64 / std::f64::consts::PI) as f32;
+            rt.stable_rotation_count = rt.stable_rotation_count_f as i64;
+
+            // Keep renderer snapshot fields in sync with stable physics.
+            rt.tracking = rt.stable_current_vel != 0.0;
+            rt.total_accumulated_rotation = (rt.stable_rotation_count_fd / rate).to_degrees() as f32;
+            rt.display_rotation = rt.total_accumulated_rotation;
+            rt.spm = rt.stable_rpm as f32;
+            rt.stable_visual_total_rotation = Some(rt.stable_rotation_count_f * 360.0);
+
+            if rt.stable_rotation_count != rt.stable_last_rotation_count {
+                rt.stable_scoring_rotation_count += 1;
+                let src = rt.stable_scoring_rotation_count;
+                let req = rt.stable_requirement;
+                if src > req + 3 && (src - (req + 3)) % 2 == 0 {
+                    self.apply_score(
+                        obj_idx,
+                        None,
+                        Judgement { max_result: HitResult::LargeBonus },
+                        HitResult::LargeBonus,
+                        t,
+                        0.0,
+                        false,
+                        "stick",
+                    );
+                } else if src > 1 && src % 2 == 0 {
+                    self.apply_score(
+                        obj_idx,
+                        None,
+                        Judgement { max_result: HitResult::SmallBonus },
+                        HitResult::SmallBonus,
+                        t,
+                        0.0,
+                        false,
+                        "stick",
+                    );
+                } else if src > 1 {
+                    // Intermediate half-spin (`SpinnerSpin`): no score/combo/acc
+                    // effect, feeds `HpSpinnerSpin` (+0.0085 * hp_mult_normal)
+                    // in `build_health`.
+                    self.timeline.push(TimelineEntry {
+                        time: t,
+                        object_index: obj_idx,
+                        label: "sspin".to_string(),
+                        result: HitResult::IgnoreHit,
+                        combo: self.score.combo,
+                        score: self.score.total_score(),
+                        classic_score: self.score.classic_display_score(),
+                        accuracy: self.display_accuracy(),
+                        unstable_rate: self.score.unstable_rate(),
+                        time_offset: 0.0,
+                        cursor: self.cursor,
+                    });
+                }
+                rt.stable_last_rotation_count = rt.stable_rotation_count;
+            }
+        }
+
+        self.runtime[obj_idx].spinner = Some(rt);
+    }
+
+    /// osu!stable spinner completion settlement (ported from `danser-go`
+    /// `Spinner.UpdatePostFor`).
+    fn spinner_update_post_stable(&mut self, obj_idx: usize, t: f64) {
+        let end_i = self.objects[obj_idx].end_time.trunc();
+        let mut rt = self.runtime[obj_idx]
+            .spinner
+            .take()
+            .expect("spinner runtime");
+
+        if !rt.judged && t >= end_i {
+            let req = rt.stable_requirement;
+            let src = rt.stable_scoring_rotation_count;
+            let (req_great, req_ok, req_meh) = if self.old_spinner_scoring {
+                (req + 2, req + 1, req)
+            } else {
+                (req + 1, req - 1, req / 4)
+            };
+
+            let result = if (!self.old_spinner_scoring && req == 0) || src >= req_great {
+                HitResult::Great
+            } else if src >= req_ok {
+                HitResult::Ok
+            } else if src >= req_meh {
+                HitResult::Meh
+            } else {
+                HitResult::Miss
+            };
+
+            rt.tracking = false;
+            rt.judged = true;
+            rt.result = Some(result);
+            self.runtime[obj_idx].judged = true;
+            self.runtime[obj_idx].result = Some(result);
+            self.apply_score(
+                obj_idx,
+                None,
+                Judgement { max_result: HitResult::Great },
+                result,
+                t,
+                0.0,
+                false,
+                "spinner",
+            );
+        }
+
+        self.runtime[obj_idx].spinner = Some(rt);
+    }
+
 
 
     // ------------------------------------------------------------------
@@ -2401,8 +2814,17 @@ impl Engine {
         let event_offset = (t - end_time).min(max_judgement_offset);
 
         let combo_override = self.classic_combo_override(obj_idx, nested_idx, result);
-        self.score
-            .apply_result_with_combo(judgement, result, t, event_offset, has_windows, self.rate, combo_override);
+        let is_slider_tick = label.starts_with("tick");
+        self.score.apply_result_detailed(
+            judgement,
+            result,
+            t,
+            event_offset,
+            has_windows,
+            self.rate,
+            combo_override,
+            is_slider_tick,
+        );
 
         // `JudgementResult.TimeAbsolute`: min(RawTime, GetEndTime() +
         // MaximumJudgementOffset). `event_offset` is already that clamped
@@ -2438,6 +2860,163 @@ impl Engine {
     ///   `HpMultiplierNormal`, and NO combo-end bonus.
     fn build_health(&self) -> crate::health::HealthInfo {
         use crate::health as h;
+
+        if self.is_legacy_replay && self.classic_health {
+            let drain_start = self
+                .objects
+                .first()
+                .map(|o| o.start_time.trunc() - o.time_preempt.trunc())
+                .unwrap_or(0.0);
+            let drain_end = self
+                .objects
+                .last()
+                .map(|o| o.end_time.trunc())
+                .unwrap_or(0.0);
+
+            let mut no_drain: Vec<(f64, f64)> = Vec::new();
+            for &(b0, b1) in &self.breaks {
+                let p0 = self
+                    .objects
+                    .iter()
+                    .map(|o| o.end_time.trunc())
+                    .filter(|&t| t <= b0)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let p1 = self
+                    .objects
+                    .iter()
+                    .map(|o| o.start_time.trunc())
+                    .filter(|&t| t >= b1)
+                    .fold(f64::INFINITY, f64::min);
+                no_drain.push((p0, p1));
+            }
+
+            let spinner_ratio = h::difficulty_range(self.od, 3.0, 5.0, 7.5);
+            let mut objs: Vec<h::StableHealthObject> = Vec::with_capacity(self.objects.len());
+            let mut spinner_ranges: Vec<(f64, f64)> = Vec::new();
+            let mut combo_end_flags: Vec<bool> = Vec::with_capacity(self.objects.len());
+
+            for (i, obj) in self.objects.iter().enumerate() {
+                let is_combo_end =
+                    (i + 1 == self.objects.len()) || self.effective_new_combo.get(i + 1).copied().unwrap_or(false);
+                combo_end_flags.push(is_combo_end);
+
+                let start = obj.start_time.trunc();
+                let end = obj.end_time.trunc();
+                let (slider_repeats, slider_ticks, spinner_spins) = match &obj.kind {
+                    ProcKind::Slider { nested, span_count, .. } => {
+                        let ticks = nested.iter().filter(|n| n.kind == NestedKind::Tick).count();
+                        (span_count + 1, ticks, 0)
+                    }
+                    ProcKind::Spinner { .. } => {
+                        if !self.old_spinner_scoring {
+                            spinner_ranges.push((start, end));
+                        }
+                        let spins = (((end - start) / 1000.0) * spinner_ratio).max(0.0) as usize;
+                        (0, 0, spins)
+                    }
+                    ProcKind::Circle => (0, 0, 0),
+                };
+
+                objs.push(h::StableHealthObject {
+                    start,
+                    end,
+                    slider_repeats,
+                    slider_ticks,
+                    spinner_spins,
+                    is_combo_end,
+                });
+            }
+
+            let (passive_drain, hp_mult_normal, hp_mult_combo_end) =
+                h::compute_drain_rate_stable(&objs, drain_start, &self.breaks, self.hp_drain);
+            let drain_rate = if self.half_time {
+                passive_drain * 0.75
+            } else {
+                passive_drain
+            };
+
+            let mut info = crate::health::HealthInfo {
+                drain_rate,
+                drain_start,
+                drain_end,
+                no_drain,
+                spinner_ranges,
+                ..Default::default()
+            };
+
+            let mut events: Vec<(f64, f64)> = Vec::with_capacity(self.timeline.len());
+            let mut hp = 1.0f64;
+            let mut prev_t = drain_start;
+            let mut failed = false;
+            let mut current_katu = 0u32;
+            let mut current_bad = 0u32;
+            let mut judged_top = vec![false; self.objects.len()];
+
+            for e in &self.timeline {
+                hp = (hp - info.drain_rate * h::drain_span(&info, prev_t, e.time)).max(0.0);
+                prev_t = e.time;
+
+                let is_tick = e.label.starts_with("tick");
+                let is_spinner_spin = e.label == "sspin";
+                let mut amount = h::increase_for_stable(
+                    e.result,
+                    is_tick,
+                    is_spinner_spin,
+                    self.hp_drain,
+                    hp_mult_normal,
+                );
+
+                // `danser-go` `OsuRuleSet.processGekiKatu` + combo-end HP bonus.
+                let is_top_level = matches!(e.label.as_str(), "circle" | "slider" | "spinner");
+                if is_top_level {
+                    match e.result {
+                        HitResult::Ok => current_katu += 1,
+                        HitResult::Meh | HitResult::Miss => current_bad += 1,
+                        _ => {}
+                    }
+                    if e.object_index < judged_top.len() {
+                        judged_top[e.object_index] = true;
+                    }
+                    if combo_end_flags.get(e.object_index).copied().unwrap_or(false) {
+                        let mut all_clicked = true;
+                        let mut k = e.object_index;
+                        while k > 0 {
+                            if self.effective_new_combo.get(k).copied().unwrap_or(false) {
+                                break;
+                            }
+                            k -= 1;
+                            if !judged_top[k] {
+                                all_clicked = false;
+                                break;
+                            }
+                        }
+                        if hit_result_ext::is_hit(e.result) {
+                            let bonus = if current_katu == 0 && current_bad == 0 && all_clicked {
+                                0.07 // GekiAddition = 14 / 200
+                            } else if current_bad == 0 && all_clicked {
+                                0.05 // KatuAddition = 10 / 200
+                            } else {
+                                0.03 // MuAddition = 6 / 200
+                            };
+                            amount += hp_mult_combo_end * bonus;
+                        }
+                        current_katu = 0;
+                        current_bad = 0;
+                    }
+                }
+
+                hp = (hp + amount).clamp(0.0, 1.0);
+                let is_bonus_judgement = e.label == "stick" || is_spinner_spin || h::is_bonus(e.result);
+                if hp <= 1e-7 && !is_bonus_judgement && e.result != HitResult::IgnoreHit {
+                    failed = true;
+                }
+                events.push((e.time, hp));
+            }
+
+            info.events = events;
+            info.failed = failed;
+            return info;
+        }
 
         let drain_start = self.objects.first().map(|o| o.start_time).unwrap_or(0.0);
         let drain_end = self.objects.last().map(|o| o.end_time).unwrap_or(0.0);
@@ -2943,11 +3522,10 @@ SliderTickRate:1
 
     #[test]
     fn stable_slider_head_blocks_overlapping_objects_until_slider_ends() {
-        // 1. Overlapping sliders (`TestInputDoesNotFallThroughOverlappingSliders`):
-        //    beat_length=1000, SV=1.4 -> 0.14 px/ms -> length 35 = 250ms.
-        //    Slider 0: 1000..1250 at (100, 50); Slider 1: 1250..1500 at (100, 80).
-        //    Midpoint (100, 65) hovers both (15px <= 36.48px). OD0 meh = 199.5ms.
-        //    Click at 1100 (-150ms vs Slider 1) must be eaten by active Slider 0!
+        // Strict `danser-go` `CanBeHitStable` + `slider.go:121`:
+        // 1. Overlapping sliders with `end_time + 3 >= next.start_time` (2B / immediate
+        //    transition: Slider 0 1000..1250, Slider 1 1250..1500) are NOT blocked once
+        //    Slider 0's head is already judged.
         let osu_sliders = "\
 osu file format v14
 [General]
@@ -2965,38 +3543,24 @@ SliderTickRate:1
 100,50,1000,2,0,L|135:50,1,35
 100,80,1250,2,0,L|135:80,1,35
 ";
-        let frames_blocked = vec![
+        let frames_immediate = vec![
             ReplayFrame { time: 500.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
             ReplayFrame { time: 1000.0, position: (100.0, 65.0), left: false, right: true, smoke: false },
             ReplayFrame { time: 1100.0, position: (100.0, 65.0), left: true, right: false, smoke: false },
             ReplayFrame { time: 1125.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
             ReplayFrame { time: 1250.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
         ];
-        let e_blocked = run_map(osu_sliders, 0, true, &frames_blocked);
-        let h0 = e_blocked.timeline.iter().find(|e| e.object_index == 0 && e.label == "head").unwrap();
-        let h1 = e_blocked.timeline.iter().find(|e| e.object_index == 1 && e.label == "head").unwrap();
+        let e_imm = run_map(osu_sliders, 0, true, &frames_immediate);
+        let h0 = e_imm.timeline.iter().find(|e| e.object_index == 0 && e.label == "head").unwrap();
+        let h1 = e_imm.timeline.iter().find(|e| e.object_index == 1 && e.label == "head").unwrap();
         assert_eq!(h0.result, HitResult::LargeTickHit);
-        assert_eq!(h1.result, HitResult::LargeTickMiss);
-        assert!(h1.time > 1400.0, "slider 1 head must miss via timeout, got {}", h1.time);
+        assert_eq!(h1.result, HitResult::LargeTickHit);
+        assert_eq!(h1.time, 1100.0);
 
-        // 2. Once Slider 0 finishes (t=1250), input at t=1300 reaches Slider 1 head.
-        let frames_after_end = vec![
-            ReplayFrame { time: 500.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
-            ReplayFrame { time: 1000.0, position: (100.0, 65.0), left: false, right: true, smoke: false },
-            ReplayFrame { time: 1025.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
-            ReplayFrame { time: 1250.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
-            ReplayFrame { time: 1300.0, position: (100.0, 65.0), left: true, right: false, smoke: false },
-            ReplayFrame { time: 1325.0, position: (100.0, 65.0), left: false, right: false, smoke: false },
-        ];
-        let e_after = run_map(osu_sliders, 0, true, &frames_after_end);
-        let h1_after = e_after.timeline.iter().find(|e| e.object_index == 1 && e.label == "head").unwrap();
-        assert_eq!(h1_after.result, HitResult::LargeTickHit);
-        assert_eq!(h1_after.time, 1300.0);
-
-        // 3. Even after a slider head MISSED (at 1130), stable keeps blocking
-        //    overlapping objects underneath until the slider finishes (t=2000),
-        //    unlike lazer OsuModClassic's 101ms head_expired cutoff.
-        let osu_missed_head = "\
+        // 2. Post-slider overlapping object (`end_time + 3 < next.start_time`, even after
+        //    a missed slider head at 1130) IS blocked until the slider finishes (t=2000),
+        //    with no lazer 801ms head_expired cutoff.
+        let osu_post_slider = "\
 osu file format v14
 [General]
 Mode: 0
@@ -3011,18 +3575,61 @@ SliderTickRate:1
 0,500,4,1,0,100,1,0
 [HitObjects]
 200,200,1000,2,0,L|480:200,1,280
-210,200,1300,1,0,0:0:0:0:
+210,200,2005,1,0,0:0:0:0:
 ";
         let frames_missed = vec![
             ReplayFrame { time: 500.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
             ReplayFrame { time: 1130.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
-            ReplayFrame { time: 1300.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
-            ReplayFrame { time: 1350.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1700.0, position: (205.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1750.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 2005.0, position: (205.0, 200.0), left: false, right: false, smoke: false },
         ];
-        let e_missed = run_map(osu_missed_head, 0, true, &frames_missed);
+        let e_missed = run_map(osu_post_slider, 0, true, &frames_missed);
+        assert!(!e_missed.shakes.is_empty(), "click at 1700 on post-slider circle must shake while slider is active");
         let c1 = e_missed.timeline.iter().find(|e| e.object_index == 1 && e.label == "circle").unwrap();
         assert_eq!(c1.result, HitResult::Miss);
-        assert!(c1.time > 1400.0, "click at 1300 must stay blocked in stable until slider end, got {}", c1.time);
+        assert!(c1.time > 2005.0);
+    }
+
+    #[test]
+    fn stable_ultra_short_slider_emits_delayed_head_miss_after_end() {
+        // beat_length=200, SV=1.4 -> 0.7 px/ms -> length 35 = 50ms slider (1000..1050).
+        // OD8 Hit50 = 120ms -> head miss window expires after t=1120 (well after slider end!).
+        // Circle 1 at t=1100 is not blocked by already-judged slider 0; unhit head emits
+        // delayed `LargeTickMiss` at t > 1120 and resets combo (`danser-go` `slider.go`).
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,200,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|135:100,1,35
+300,100,1100,1,0,0:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (300.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1050.0, position: (300.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1100.0, position: (300.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1110.0, position: (300.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1150.0, position: (300.0, 100.0), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 0, true, &frames);
+        let slider = e.timeline.iter().find(|ev| ev.label == "slider").unwrap();
+        let head = e.timeline.iter().find(|ev| ev.label == "head").unwrap();
+        let circle = e.timeline.iter().find(|ev| ev.label == "circle").unwrap();
+        assert_eq!(slider.time, 1050.0);
+        assert_eq!(circle.result, HitResult::Great);
+        assert_eq!(head.result, HitResult::LargeTickMiss);
+        assert!(head.time > 1120.0, "delayed head miss must fire after start+Hit50 (1120), got {}", head.time);
+        assert_eq!(head.combo, 0, "delayed head miss resets combo");
     }
 
     #[test]
@@ -3551,5 +4158,253 @@ SliderTickRate:1
         let e = run_map(osu, 0, false, &frames);
         assert_eq!(e.score.get_count(HitResult::SliderTailHit), 1);
         assert_eq!(e.score.highest_combo, 2);
+    }
+
+    #[test]
+    fn stable_same_frame_double_tap_assigns_second_key_to_slider_head() {
+        // Circle at (100, 100), Slider head at (300, 100) — both hit on the same frame
+        // with Left+Right rising edges? Actually a single cursor hits stacked objects:
+        // Circle at t=1000, Slider starting at t=1005 at the exact same position (100, 100).
+        // Left consumes Circle; Right consumes Slider head and owns `stable_down_button = 2`.
+        // Releasing Left while holding Right through the slider must keep tracking alive.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+100,100,1005,2,0,L|240:100,1,140
+";
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: true, smoke: false },
+            ReplayFrame { time: 1050.0, position: (114.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1200.0, position: (156.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1350.0, position: (198.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1505.0, position: (240.0, 100.0), left: false, right: true, smoke: false },
+        ];
+        let e = run_map(osu, 0, true, &frames);
+        // Circle hit Great + Slider hit Great (all nested pieces hit).
+        assert_eq!(e.score.get_count(HitResult::Great), 2);
+        assert_eq!(e.score.get_count(HitResult::Miss), 0);
+        assert_eq!(e.score.get_count(HitResult::LargeTickMiss), 0);
+    }
+
+    #[test]
+    fn stable_same_frame_double_tap_on_notelock_consumes_both_keys_and_blocks_under_slider() {
+        // Object 0 at t=1000 (not yet judged), Object 1 at t=1500 (notelocked while t=1200).
+        // Pressing Left+Right on the same frame at Object 1's position must produce only ONE shake.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+300,100,1500,1,0,0:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (300.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1200.0, position: (300.0, 100.0), left: true, right: true, smoke: false },
+        ];
+        let e = run_map(osu, 0, true, &frames);
+        assert_eq!(e.shakes.len(), 1);
+    }
+
+    #[test]
+    fn stable_spinner_physics_spun_out_and_bonus_ticks() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+256,192,1000,12,0,4000
+";
+        // Active clockwise spinning at ~450 RPM should clear the spinner with Great
+        // and emit bonus ticks (`SmallBonus` and `LargeBonus`) + `"sspin"` HP markers.
+        let mut frames = vec![ReplayFrame {
+            time: 980.0,
+            position: (306.0, 192.0),
+            left: false,
+            right: false,
+            smoke: false,
+        }];
+        let mut t = 1000.0;
+        let mut angle = 0.0f64;
+        while t <= 4020.0 {
+            angle += 0.72; // ~0.72 rad per 16ms -> ~0.045 rad/ms (~430 RPM)
+            let x = 256.0 + 60.0 * angle.cos() as f32;
+            let y = 192.0 + 60.0 * angle.sin() as f32;
+            frames.push(ReplayFrame { time: t, position: (x, y), left: true, right: false, smoke: false });
+            t += 16.0;
+        }
+        let e = run_map(osu, 0, true, &frames);
+        let spin = e.timeline.iter().find(|ev| ev.label == "spinner").unwrap();
+        assert_eq!(spin.result, HitResult::Great);
+        assert!(e.timeline.iter().any(|ev| ev.result == HitResult::SmallBonus));
+        assert!(e.timeline.iter().any(|ev| ev.label == "sspin"));
+        // Post-20190510 stable replay populates spinner_ranges for 0.25x passive drain.
+        assert_eq!(e.health.spinner_ranges, vec![(1000.0, 4000.0)]);
+    }
+
+    #[test]
+    fn stable_hp_preempt_drain_start_and_halftime_scaling() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+300,100,2000,5,0,0:0:0:0:
+";
+        let nm = run_map(osu, 0, true, &[]);
+        // Stable drains from first_object.start - preempt (AR9 -> 600ms preempt -> 400ms).
+        assert!((nm.health.drain_start - 400.0).abs() < 1e-6);
+
+        let ht = run_map(osu, crate::mods::legacy_bits::HALFTIME, true, &[]);
+        // HalfTime scales passive drain rate by 0.75x.
+        assert!((ht.health.drain_rate - nm.health.drain_rate * 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn stable_hp_combo_end_slider_grants_geki_bonus() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+200,100,2000,2,0,L|340:100,1,140
+300,100,4000,5,0,0:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1100.0, position: (200.0, 100.0), left: false, right: false, smoke: false },
+            // Miss first circle? No, hit first circle, miss slider tail? Wait: to see HP rise
+            // on the combo-end slider, drop HP first by missing circle 0 so HP < 1.0.
+            ReplayFrame { time: 2000.0, position: (200.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 2250.0, position: (270.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 2500.0, position: (340.0, 100.0), left: true, right: false, smoke: false },
+        ];
+        // Miss circle 0 (start with cursor far away), hit slider 1 completely -> Mu bonus (+0.03 * mult) on top of Great (+0.03 * mult).
+        let miss_first_frames = vec![
+            ReplayFrame { time: 500.0, position: (400.0, 300.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1900.0, position: (200.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 2000.0, position: (200.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 2250.0, position: (270.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 2500.0, position: (340.0, 100.0), left: true, right: false, smoke: false },
+        ];
+        let _ = frames;
+        let e = run_map(osu, 0, true, &miss_first_frames);
+        let slider_idx = e.timeline.iter().position(|ev| ev.label == "slider").unwrap();
+        let prev_hp = e.health.events[slider_idx - 1].1;
+        let after_hp = e.health.events[slider_idx].1;
+        // Without combo-end bonus, HP gain would be ~0.03*mult minus drain; with Mu bonus it's ~0.06*mult minus drain (>0.05).
+        assert!(after_hp - prev_hp > 0.045, "expected combo-end Mu bonus on slider: prev={prev_hp}, after={after_hp}");
+    }
+
+    #[test]
+    fn lazer_classic_mod_stays_isolated_from_stable_scoring_accuracy_combo_and_health() {
+        // Lazer replay with OsuModClassic enabled (is_legacy_replay == false):
+        // - Must use Lazer weighted accuracy, NOT stable classic_accuracy().
+        // - Must use Lazer OsuModClassic combo order (tail SmallTickHit holds combo;
+        //   slider body Great/Ok/Meh increments combo).
+        // - Must NOT enable ScoreV1 (score_v1() == 0).
+        // - Must use Lazer OsuLegacyHealthProcessor (drain_start == first object start,
+        //   spinner_ranges empty).
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|240:100,1,140
+256,192,2500,12,0,4000
+";
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1250.0, position: (170.0, 100.0), left: true, right: false, smoke: false },
+            // Drop slider tail at 1464 -> head Great-tick + tick Great-tick + tail SmallTickMiss -> slider body Ok.
+            ReplayFrame { time: 1450.0, position: (400.0, 300.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1600.0, position: (400.0, 300.0), left: false, right: false, smoke: false },
+        ];
+        let mut engine = run_map_lazer_classic(osu, &frames);
+        // Calling set_legacy_replay_version on a lazer replay must be a no-op.
+        engine.set_legacy_replay_version(20180101);
+        assert!(!engine.old_spinner_scoring);
+        assert!(!engine.old_post_handling);
+
+        // Display accuracy stays Lazer weighted accuracy, distinct from classic_accuracy().
+        assert!((engine.display_accuracy() - engine.score.accuracy()).abs() < 1e-12);
+        assert!(engine.score.accuracy() != engine.score.classic_accuracy());
+
+        // ScoreV1 is never enabled for Lazer Classic.
+        assert_eq!(engine.score.score_v1(), 0);
+
+        // Lazer Classic combo: tail SmallTickMiss holds combo (does not decrement/reset);
+        // slider body Ok increments combo instead of holding it.
+        let body = engine.timeline.iter().find(|e| e.label == "slider").unwrap();
+        let tail = engine.timeline.iter().find(|e| e.label == "tail").unwrap();
+        assert_eq!(body.result, HitResult::Ok);
+        assert!(body.combo > tail.combo, "lazer classic slider body must increment combo: tail={}, body={}", tail.combo, body.combo);
+
+        // Lazer OsuLegacyHealthProcessor starts at first object start (1000.0), not start - preempt (400.0),
+        // and leaves spinner_ranges empty.
+        assert!((engine.health.drain_start - 1000.0).abs() < 1e-6);
+        assert!(engine.health.spinner_ranges.is_empty());
     }
 }

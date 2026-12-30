@@ -34,6 +34,10 @@ pub struct HealthInfo {
     /// `beatmap.Breaks`): each break widens to
     /// `[last object end <= break.start, first object start >= break.end]`.
     pub no_drain: Vec<(f64, f64)>,
+    /// Spinner active spans `(start, end)` where osu!stable (post-20190510)
+    /// applies `0.25x` passive drain. Empty for lazer replays and pre-20190510
+    /// old-spinner replays.
+    pub spinner_ranges: Vec<(f64, f64)>,
     /// `(time, health after increase)` per timeline judgement, in
     /// timeline order. Health at an arbitrary time interpolates the
     /// drain backwards from the next-latest entry (`health_at`).
@@ -42,6 +46,185 @@ pub struct HealthInfo {
     /// <= 0` on a non-bonus judgement). Informational - replays of
     /// passing scores never set this.
     pub failed: bool,
+}
+
+/// One top-level object for the osu!stable (`danser-go` `HealthProcessor`)
+/// drain solver.
+pub struct StableHealthObject {
+    pub start: f64,
+    pub end: f64,
+    /// Head + repeats + tail count (`span_count + 1`) for sliders; 0 otherwise.
+    pub slider_repeats: usize,
+    /// Inner slider tick count (`NestedKind::Tick`) for sliders; 0 otherwise.
+    pub slider_ticks: usize,
+    /// Required half-spins (`floor((end - start) / 1000 * SpinnerRatio)`) for spinners; 0 otherwise.
+    pub spinner_spins: usize,
+    /// True when this object ends its combo (last object, or next object starts a new combo).
+    pub is_combo_end: bool,
+}
+
+/// osu!stable (`danser-go` `HealthProcessor.addResultInternal`) health delta
+/// normalized to `[0.0, 1.0]` (`MaxHp = 200.0`).
+///
+/// Key differences from Lazer's `OsuLegacyHealthProcessor`:
+/// - Low HP (`HP < 5`) scales `Ok` (100) and `Meh` (50) recovery up to `8x`
+///   via `DifficultyRange(hp, 8 * base, base, base)`.
+/// - Intermediate spinner half-spins (`"sspin"` / `is_spinner_spin`) grant
+///   `HpSpinnerSpin` (`1.7 / 200.0 = 0.0085`).
+/// - Misses are never multiplied by `hp_mult_normal`.
+pub fn increase_for_stable(
+    result: HitResult,
+    is_slider_tick: bool,
+    is_spinner_spin: bool,
+    hp_drain: f64,
+    hp_mult_normal: f64,
+) -> f64 {
+    if is_spinner_spin {
+        return hp_mult_normal * 0.0085;
+    }
+    match result {
+        HitResult::SmallTickMiss | HitResult::LargeTickMiss => {
+            difficulty_range(hp_drain, -0.02, -0.075, -0.14)
+        }
+        HitResult::Miss => difficulty_range(hp_drain, -0.03, -0.125, -0.2),
+        HitResult::SmallTickHit => hp_mult_normal * 0.02,
+        HitResult::SliderTailHit | HitResult::LargeTickHit => {
+            if is_slider_tick {
+                hp_mult_normal * 0.015
+            } else {
+                hp_mult_normal * 0.02
+            }
+        }
+        HitResult::Meh => hp_mult_normal * difficulty_range(hp_drain, 8.0 * 0.002, 0.002, 0.002),
+        HitResult::Ok => hp_mult_normal * difficulty_range(hp_drain, 8.0 * 0.011, 0.011, 0.011),
+        HitResult::Great => hp_mult_normal * 0.03,
+        HitResult::SmallBonus => hp_mult_normal * 0.0085,
+        HitResult::LargeBonus => hp_mult_normal * 0.01,
+        _ => 0.0,
+    }
+}
+
+/// osu!stable `HealthProcessor.CalculateRate` (ported from `danser-go`
+/// `app/rulesets/osu/healthprocessor.go`), normalized to `MaxHp = 200.0`.
+///
+/// Returns `(passive_drain_per_ms, hp_mult_normal, hp_mult_combo_end)`.
+pub fn compute_drain_rate_stable(
+    objects: &[StableHealthObject],
+    drain_start: f64,
+    breaks: &[(f64, f64)],
+    hp_drain: f64,
+) -> (f64, f64, f64) {
+    if objects.is_empty() {
+        return (0.00025, 1.0, 1.0);
+    }
+
+    let lowest_hp_ever = difficulty_range(hp_drain, 0.975, 0.8, 0.3);
+    let lowest_hp_combo_end = difficulty_range(hp_drain, 0.99, 0.85, 0.4);
+    let lowest_hp_end = difficulty_range(hp_drain, 0.99, 0.9, 0.4);
+    let hp_recovery_available = difficulty_range(hp_drain, 0.04, 0.02, 0.0);
+
+    let mut breaks: Vec<(f64, f64)> = breaks.to_vec();
+    breaks.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut passive_drain = 0.00025f64; // 0.05 / 200.0
+    let mut mult_normal = 1.0f64;
+    let mut mult_combo_end = 1.0f64;
+
+    loop {
+        let mut current_hp = 1.0f64;
+        let mut current_hp_uncapped = 1.0f64;
+        let mut last_time = drain_start;
+        let mut current_break = 0usize;
+        let mut combo_too_low_count = 0usize;
+        let mut fail = false;
+
+        let add_hp = |amount: f64, cur: &mut f64, uncapped: &mut f64| {
+            *uncapped = (*uncapped + amount).max(0.0);
+            *cur = (*cur + amount).clamp(0.0, 1.0);
+        };
+
+        for obj in objects {
+            while current_break < breaks.len() && breaks[current_break].1 <= obj.start {
+                if breaks[current_break].0 >= last_time {
+                    last_time = obj.start;
+                }
+                current_break += 1;
+            }
+
+            let pre = passive_drain * (obj.start - last_time).max(0.0);
+            add_hp(-pre, &mut current_hp, &mut current_hp_uncapped);
+            last_time = obj.end;
+
+            if current_hp <= lowest_hp_ever {
+                fail = true;
+                passive_drain *= 0.96;
+                break;
+            }
+
+            let decr = passive_drain * (obj.end - obj.start).max(0.0);
+            let hp_overkill = (decr - current_hp).max(0.0);
+            add_hp(-decr, &mut current_hp, &mut current_hp_uncapped);
+
+            for _ in 0..obj.slider_repeats {
+                add_hp(mult_normal * 0.02, &mut current_hp, &mut current_hp_uncapped);
+            }
+            for _ in 0..obj.slider_ticks {
+                add_hp(mult_normal * 0.015, &mut current_hp, &mut current_hp_uncapped);
+            }
+            for _ in 0..obj.spinner_spins {
+                add_hp(mult_normal * 0.0085, &mut current_hp, &mut current_hp_uncapped);
+            }
+
+            if hp_overkill > 0.0 && current_hp - hp_overkill <= lowest_hp_ever {
+                fail = true;
+                passive_drain *= 0.96;
+                break;
+            }
+
+            if obj.is_combo_end {
+                // Hit300g = Hit300 (6/200) + GekiAddition (14/200)
+                add_hp(
+                    mult_normal * 0.03 + mult_combo_end * 0.07,
+                    &mut current_hp,
+                    &mut current_hp_uncapped,
+                );
+                if current_hp < lowest_hp_combo_end {
+                    combo_too_low_count += 1;
+                    if combo_too_low_count > 2 {
+                        mult_combo_end *= 1.07;
+                        mult_normal *= 1.03;
+                        fail = true;
+                        break;
+                    }
+                }
+            } else {
+                add_hp(mult_normal * 0.03, &mut current_hp, &mut current_hp_uncapped);
+            }
+        }
+
+        if !fail && current_hp < lowest_hp_end {
+            fail = true;
+            passive_drain *= 0.94;
+            mult_combo_end *= 1.01;
+            mult_normal *= 1.01;
+        }
+
+        let recovery = (current_hp_uncapped - 1.0) / objects.len() as f64;
+        if !fail && recovery < hp_recovery_available {
+            fail = true;
+            passive_drain *= 0.96;
+            mult_combo_end *= 1.02;
+            mult_normal *= 1.01;
+        }
+
+        if mult_normal.is_infinite() || mult_combo_end.is_infinite() {
+            return (0.0, 1.0, 1.0);
+        }
+
+        if !fail {
+            return (passive_drain, mult_normal, mult_combo_end);
+        }
+    }
 }
 
 /// `IBeatmapDifficultyInfo.DifficultyRange` (linear interpolation through
@@ -294,6 +477,27 @@ pub fn drain_span(info: &HealthInfo, a: f64, b: f64) -> f64 {
             span -= o1 - o0;
         }
     }
+    // On osu!stable (post-20190510), passive drain during active spinners is 0.25x.
+    if !info.spinner_ranges.is_empty() {
+        let mut spinner_overlap = 0.0;
+        for &(s0, s1) in &info.spinner_ranges {
+            let o0 = s0.max(a);
+            let o1 = s1.min(b);
+            if o1 <= o0 {
+                continue;
+            }
+            let mut active = o1 - o0;
+            for &(p0, p1) in &info.no_drain {
+                let n0 = p0.max(o0);
+                let n1 = p1.min(o1);
+                if n1 > n0 {
+                    active -= n1 - n0;
+                }
+            }
+            spinner_overlap += active.max(0.0);
+        }
+        span -= 0.75 * spinner_overlap;
+    }
     span.max(0.0)
 }
 
@@ -323,5 +527,38 @@ mod tests {
         let increases = vec![(1000.0, 0.03), (1000.0, 0.03)];
         let rate = compute_drain_rate(&increases, 1000.0, &[], target_minimum_health(5.0));
         assert!(rate.is_finite());
+    }
+
+    #[test]
+    fn stable_hp_helpers_and_drain_span_spinner_scaling() {
+        // Low HP (HP=0) boosts Ok/Meh recovery by 8x; misses are never scaled by mult_normal.
+        let ok_hp0 = increase_for_stable(HitResult::Ok, false, false, 0.0, 1.5);
+        assert!((ok_hp0 - 1.5 * 8.0 * 0.011).abs() < 1e-12);
+        let meh_hp0 = increase_for_stable(HitResult::Meh, false, false, 0.0, 1.0);
+        assert!((meh_hp0 - 8.0 * 0.002).abs() < 1e-12);
+        let miss_hp5 = increase_for_stable(HitResult::Miss, false, false, 5.0, 2.0);
+        assert!((miss_hp5 - (-0.125)).abs() < 1e-12);
+        let spin_hp5 = increase_for_stable(HitResult::IgnoreHit, false, true, 5.0, 1.2);
+        assert!((spin_hp5 - 1.2 * 0.0085).abs() < 1e-12);
+
+        // Spinner ranges reduce drainable span to 0.25x during spinners while respecting breaks.
+        let info = HealthInfo {
+            drain_rate: 0.0002,
+            drain_start: 0.0,
+            drain_end: 5000.0,
+            no_drain: vec![(2000.0, 2500.0)],
+            spinner_ranges: vec![(1000.0, 3000.0)],
+            events: Vec::new(),
+            failed: false,
+        };
+        // [0, 4000]: 0..1000 (1000) + 1000..2000 (250) + 2000..2500 (0) + 2500..3000 (125) + 3000..4000 (1000) = 2375
+        assert!((drain_span(&info, 0.0, 4000.0) - 2375.0).abs() < 1e-9);
+
+        let objs = vec![
+            StableHealthObject { start: 1000.0, end: 1000.0, slider_repeats: 0, slider_ticks: 0, spinner_spins: 0, is_combo_end: false },
+            StableHealthObject { start: 1500.0, end: 2000.0, slider_repeats: 2, slider_ticks: 1, spinner_spins: 0, is_combo_end: true },
+        ];
+        let (drain, mn, mc) = compute_drain_rate_stable(&objs, 500.0, &[], 5.0);
+        assert!(drain > 0.0 && mn >= 1.0 && mc >= 1.0);
     }
 }

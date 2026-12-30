@@ -111,6 +111,8 @@ fn main() {
     let processed = process::process(&map, difficulty, classic, mods.hard_rock);
 
     let mut engine = Engine::new(processed, &mods);
+    engine.set_base_difficulty(map.difficulty.hp, map.difficulty.od, map.difficulty.cs);
+    engine.set_legacy_replay_version(header_version);
     engine.run(&frames);
 
     let score = &engine.score;

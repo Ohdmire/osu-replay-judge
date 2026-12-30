@@ -214,6 +214,54 @@ pub struct ScoreProcessor {
     pub hit_events: Vec<HitEvent>,
 
     pub score_multiplier: f64,
+
+    // Real osu!stable ScoreV1 state (`danser-go` `scorev1.go`).
+    use_score_v1: bool,
+    score_v1: i64,
+    score_mult_v1: f64,
+    mod_mult_v1: f64,
+}
+
+/// osu!stable ScoreV1 mod multiplier (ported from `danser-go`
+/// `app/beatmap/difficulty/difficulty.go:GetScoreMultiplierV1` and `mods.go`).
+pub fn mod_multiplier_v1(mods: &crate::mods::Mods) -> f64 {
+    let mut multiplier = 1.0;
+
+    if mods.no_fail && !mods.score_v2 {
+        multiplier *= 0.5;
+    }
+    if mods.easy {
+        multiplier *= 0.5;
+    }
+    if mods.hard_rock {
+        multiplier *= if mods.score_v2 { 1.10 } else { 1.06 };
+    }
+    if mods.relax || mods.autopilot {
+        multiplier = 0.0;
+    }
+    if mods.spun_out {
+        multiplier *= 0.9;
+    }
+
+    if mods.rate > 1.0 {
+        let coeff = if mods.score_v2 { 0.40 } else { 0.24 };
+        multiplier *= 1.0 + coeff * (mods.rate - 1.0);
+    } else if mods.rate < 1.0 {
+        if mods.rate >= 0.75 {
+            multiplier *= 0.3 + 0.7 * (1.0 - (1.0 - mods.rate) / 0.25);
+        } else {
+            multiplier *= (0.3 * (1.0 - (0.75 - mods.rate) / 0.75)).max(0.0);
+        }
+    }
+
+    if mods.hidden {
+        multiplier *= 1.06;
+    }
+    if mods.flashlight {
+        multiplier *= 1.12;
+    }
+
+    multiplier
 }
 
 impl ScoreProcessor {
@@ -237,7 +285,24 @@ impl ScoreProcessor {
             statistics: Vec::new(),
             hit_events: Vec::new(),
             score_multiplier,
+            use_score_v1: false,
+            score_v1: 0,
+            score_mult_v1: 1.0,
+            mod_mult_v1: 1.0,
         }
+    }
+
+    /// Enables real osu!stable ScoreV1 tracking with the beatmap difficulty
+    /// multiplier (`score_mult_v1`) and mod multiplier (`mod_mult_v1`).
+    pub fn configure_score_v1(&mut self, score_mult_v1: f64, mod_mult_v1: f64) {
+        self.use_score_v1 = true;
+        self.score_mult_v1 = score_mult_v1;
+        self.mod_mult_v1 = mod_mult_v1;
+        self.score_v1 = 0;
+    }
+
+    pub fn score_v1(&self) -> i64 {
+        self.score_v1
     }
 
     fn bump(&mut self, result: HitResult, delta: i32) {
@@ -280,7 +345,65 @@ impl ScoreProcessor {
         gameplay_rate: f64,
         increases_combo_override: Option<bool>,
     ) {
+        self.apply_result_detailed(
+            judgement,
+            result,
+            raw_time,
+            time_offset,
+            has_windows,
+            gameplay_rate,
+            increases_combo_override,
+            false,
+        );
+    }
+
+    /// Full judgement application including `is_slider_tick` so osu!stable
+    /// ScoreV1 can distinguish `SliderPoint` (+10) from `SliderStart`/
+    /// `SliderRepeat` (+30).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_result_detailed(
+        &mut self,
+        judgement: Judgement,
+        result: HitResult,
+        raw_time: f64,
+        time_offset: f64,
+        has_windows: bool,
+        gameplay_rate: f64,
+        increases_combo_override: Option<bool>,
+        is_slider_tick: bool,
+    ) {
         use hit_result_ext::*;
+
+        // `danser-go` `scorev1.go:41-59`: update ScoreV1 BEFORE updating combo.
+        if self.use_score_v1 {
+            let combo_before = (self.combo - 1).max(0) as f64;
+            match result {
+                HitResult::LargeTickHit => {
+                    self.score_v1 += if is_slider_tick { 10 } else { 30 };
+                }
+                HitResult::SmallTickHit | HitResult::SliderTailHit => {
+                    self.score_v1 += 30;
+                }
+                HitResult::SmallBonus => {
+                    self.score_v1 += 100;
+                }
+                HitResult::LargeBonus => {
+                    self.score_v1 += 1100;
+                }
+                HitResult::Great | HitResult::Ok | HitResult::Meh => {
+                    let inc = match result {
+                        HitResult::Great => 300i64,
+                        HitResult::Ok => 100i64,
+                        HitResult::Meh => 50i64,
+                        _ => 0i64,
+                    };
+                    self.score_v1 += inc
+                        + ((inc as f64) * combo_before * self.score_mult_v1 * self.mod_mult_v1 / 25.0)
+                            as i64;
+                }
+                _ => {}
+            }
+        }
 
         let inc = increases_combo_override.unwrap_or_else(|| increases_combo(result));
         if inc {
@@ -393,6 +516,7 @@ impl ScoreProcessor {
         self.highest_combo = 0;
         self.statistics.clear();
         self.hit_events.clear();
+        self.score_v1 = 0;
     }
 
     pub fn get_count(&self, result: HitResult) -> i32 {
@@ -409,8 +533,12 @@ impl ScoreProcessor {
             .sum()
     }
 
-    /// `ScoreInfoExtensions.GetDisplayScore` classic conversion for osu!.
+    /// Returns real osu!stable ScoreV1 when configured (legacy replays), or
+    /// `ScoreInfoExtensions.GetDisplayScore` classic conversion for lazer.
     pub fn classic_display_score(&self) -> i64 {
+        if self.use_score_v1 {
+            return self.score_v1;
+        }
         let object_count = self.maximum_basic_object_count();
         round_to_even((object_count * object_count * 32.57 + 100000.0) * self.total_score() as f64 / 1000000.0) as i64
     }
@@ -511,5 +639,44 @@ mod tests {
         assert!((sp.classic_accuracy() - expected_classic).abs() < 1e-12);
         assert!((sp.accuracy() - expected_lazer).abs() < 1e-12);
         assert!(sp.accuracy() > sp.classic_accuracy());
+    }
+
+    #[test]
+    fn score_v1_applies_raw_hits_and_combo_multiplied_base_hits() {
+        let mut sp = ScoreProcessor::new(1.0);
+        sp.configure_score_v1(4.0, 1.0);
+        let j_great = Judgement { max_result: HitResult::Great };
+        let j_tick = Judgement { max_result: HitResult::LargeTickHit };
+        let j_bonus = Judgement { max_result: HitResult::SmallBonus };
+
+        // Object 1: Great at combo=0 -> combo_before=0 -> +300 (combo becomes 1).
+        sp.apply_result_detailed(j_great, HitResult::Great, 0.0, 0.0, true, 1.0, None, false);
+        assert_eq!(sp.score_v1(), 300);
+
+        // Slider head (raw +30, combo 1->2), tick (raw +10, combo 2->3).
+        sp.apply_result_detailed(j_tick, HitResult::LargeTickHit, 100.0, 0.0, true, 1.0, None, false);
+        sp.apply_result_detailed(j_tick, HitResult::LargeTickHit, 200.0, 0.0, false, 1.0, None, true);
+        assert_eq!(sp.score_v1(), 340);
+
+        // Object 2: Great at combo=3 -> combo_before=2 -> 300 + trunc(300 * 2 * 4 * 1 / 25) = 396.
+        sp.apply_result_detailed(j_great, HitResult::Great, 300.0, 0.0, true, 1.0, None, false);
+        assert_eq!(sp.score_v1(), 736);
+
+        // Spinner bonus points (+100, +1100) do not scale with combo/mods.
+        sp.apply_result_detailed(j_bonus, HitResult::SmallBonus, 400.0, 0.0, false, 1.0, None, false);
+        sp.apply_result_detailed(Judgement { max_result: HitResult::LargeBonus }, HitResult::LargeBonus, 500.0, 0.0, false, 1.0, None, false);
+        assert_eq!(sp.score_v1(), 1936);
+        assert_eq!(sp.classic_display_score(), 1936);
+
+        // Check mod multipliers (HD=1.06, DT=1.12, HR=1.06, HT=0.3, RX=0).
+        let hddt = crate::mods::Mods::from_legacy(
+            crate::mods::legacy_bits::HIDDEN | crate::mods::legacy_bits::DOUBLETIME,
+            true,
+        ).unwrap();
+        assert!((mod_multiplier_v1(&hddt) - 1.06 * 1.12).abs() < 1e-12);
+        let ht = crate::mods::Mods::from_legacy(crate::mods::legacy_bits::HALFTIME, true).unwrap();
+        assert!((mod_multiplier_v1(&ht) - 0.3).abs() < 1e-12);
+        let rx = crate::mods::Mods::from_legacy(crate::mods::legacy_bits::RELAX, true).unwrap();
+        assert_eq!(mod_multiplier_v1(&rx), 0.0);
     }
 }
