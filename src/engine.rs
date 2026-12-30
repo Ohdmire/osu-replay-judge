@@ -678,29 +678,50 @@ impl Engine {
         }
     }
 
-    /// Count of combo-breaking slider breaks in classic (stable) mode.
+    /// Count of combo-breaking slider breaks in osu!stable (legacy) mode.
     ///
-    /// Returns `0` when `classic_slider_behaviour` is `false` (lazer mode),
-    /// since this statistic tracks the classic/stable-specific behaviour where
-    /// breaking combo on a slider (`LargeTickMiss` on head, tick, or repeat)
-    /// settles the slider as `Ok`/`Meh` rather than `Miss` (as long as at
-    /// least one nested object is hit). Full slider `Miss`es and
-    /// non-combo-breaking tail drops (`SmallTickMiss`) are excluded.
+    /// Returns `0` when `!is_legacy_replay || !classic_slider_behaviour`, so
+    /// Lazer replays (including Lazer + `OsuModClassic`) stay isolated and
+    /// match `osu-replay-render`.
+    ///
+    /// Within a non-missed slider (`result != Miss`), each contiguous run of
+    /// `LargeTickMiss` events counts as one SB: consecutive misses merge into
+    /// a single SB, while re-catching any nested hit (`LargeTickHit`,
+    /// `SmallTickHit`, `SliderTailHit`) before another `LargeTickMiss` starts
+    /// a new SB run. Full slider `Miss`es and tail-only `SmallTickMiss` drops
+    /// are excluded.
     pub fn stable_slider_breaks(&self) -> i32 {
-        if !self.classic_slider_behaviour {
+        if !self.is_legacy_replay || !self.classic_slider_behaviour {
             return 0;
         }
+        let slider_missed_body: std::collections::HashSet<usize> = self
+            .runtime
+            .iter()
+            .enumerate()
+            .filter(|(idx, rt)| {
+                matches!(self.objects[*idx].kind, ProcKind::Slider { .. })
+                    && rt.result == Some(HitResult::Miss)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        let mut in_break_run: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut breaks = 0i32;
-        for (obj_idx, obj) in self.objects.iter().enumerate() {
-            if !matches!(obj.kind, ProcKind::Slider { .. }) {
+        for e in &self.timeline {
+            if !matches!(self.objects[e.object_index].kind, ProcKind::Slider { .. })
+                || slider_missed_body.contains(&e.object_index)
+            {
                 continue;
             }
-            let rt = &self.runtime[obj_idx];
-            if rt.result == Some(HitResult::Miss) {
-                continue;
-            }
-            if rt.nested_results.iter().any(|r| *r == Some(HitResult::LargeTickMiss)) {
-                breaks += 1;
+            match e.result {
+                HitResult::LargeTickMiss => {
+                    if in_break_run.insert(e.object_index) {
+                        breaks += 1;
+                    }
+                }
+                HitResult::LargeTickHit | HitResult::SmallTickHit | HitResult::SliderTailHit => {
+                    in_break_run.remove(&e.object_index);
+                }
+                _ => {}
             }
         }
         breaks
@@ -4014,6 +4035,56 @@ SliderTickRate:1
         let e5_lazer = run_map(osu_with_tick, 0, false, &frames_tick_sb);
         assert_eq!(e5_lazer.score.get_count(HitResult::Miss), 0);
         assert_eq!(e5_lazer.stable_slider_breaks(), 0);
+
+        // 6. Multi-tick slider (beat_length=500, SV=1.4 -> 0.28 px/ms; length 420 -> 1500ms,
+        //    ticks at 1500 & 2000, tail at 2500):
+        //    - Consecutive misses (head + tick0) then catch tick1 & tail -> 1 SB.
+        //    - Miss head, re-catch tick0, miss tick1, catch tail -> 2 SBs.
+        let osu_multi_tick = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|520:100,1,420
+";
+        let frames_consecutive_sb = vec![
+            ReplayFrame { time: 500.0, position: (380.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1950.0, position: (380.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 2050.0, position: (380.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 2450.0, position: (520.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 2550.0, position: (520.0, 100.0), left: true, right: false, smoke: false },
+        ];
+        let e6a = run_map(osu_multi_tick, 0, true, &frames_consecutive_sb);
+        assert_eq!(e6a.score.get_count(HitResult::Miss), 0);
+        assert_eq!(e6a.stable_slider_breaks(), 1);
+
+        let frames_two_sb = vec![
+            ReplayFrame { time: 500.0, position: (240.0, 100.0), left: false, right: false, smoke: false },
+            // Start tracking on tick0 (t=1500, x=240; at t=1450 ball is at x=226, dist 14 < 36).
+            ReplayFrame { time: 1450.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1550.0, position: (240.0, 100.0), left: true, right: false, smoke: false },
+            // Release so tick1 (t=2000, x=380) is missed -> 2nd SB run.
+            ReplayFrame { time: 1600.0, position: (240.0, 100.0), left: false, right: false, smoke: false },
+            // Re-catch tail (t=2500, x=520; at t=2450 ball is at x=506, dist 14 < 36).
+            ReplayFrame { time: 2450.0, position: (520.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 2550.0, position: (520.0, 100.0), left: true, right: false, smoke: false },
+        ];
+        let e6b = run_map(osu_multi_tick, 0, true, &frames_two_sb);
+        assert_eq!(e6b.score.get_count(HitResult::Miss), 0);
+        assert_eq!(e6b.stable_slider_breaks(), 2);
+
+        // 7. Lazer + OsuModClassic stays isolated (returns 0 SB even on slider break).
+        let e7 = run_map_lazer_classic(osu, &frames_head_sb);
+        assert_eq!(e7.stable_slider_breaks(), 0);
     }
 
     #[test]
