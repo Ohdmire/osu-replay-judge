@@ -35,16 +35,16 @@ dependencies = [
 
 [[package]]
 name = "osu-parse"
-version = "0.3.0"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bad45952a618f16f840a3bec30b76ca6e59e38210860df91e074e3067eff0c9"
+checksum = "1f3d8bbf42111a91691baedb90d49310e2fd5e84e4b1734b582cf010778080bb"
 dependencies = [
  "lzma-rs",
 ]
 
 [[package]]
 name = "osu_replay_judge"
-version = "0.3.14"
+version = "0.3.15"
 dependencies = [
  "osu-parse",
 ]

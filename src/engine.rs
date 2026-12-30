@@ -320,9 +320,11 @@ pub struct Engine {
     relax_perfect_timing: bool,
     is_legacy_replay: bool,
     half_time: bool,
+    no_fail: bool,
     easy: bool,
     sudden_death: bool,
     perfect: bool,
+    beatmap_version: i32,
     old_spinner_scoring: bool,
     old_post_handling: bool,
     base_hp: f32,
@@ -544,9 +546,11 @@ impl Engine {
             relax_perfect_timing: mods.relax_perfect_timing,
             is_legacy_replay: mods.classic,
             half_time: mods.half_time,
+            no_fail: mods.no_fail,
             easy: mods.easy,
             sudden_death: mods.sudden_death,
             perfect: mods.perfect,
+            beatmap_version: beatmap.version,
             old_spinner_scoring: false,
             old_post_handling: false,
             base_hp,
@@ -2870,15 +2874,28 @@ impl Engine {
     /// `self.breaks`, discarding breaks that fall entirely before the first
     /// hit object or after the last hit object so `-inf`/`+inf` never leak
     /// into `HealthInfo::no_drain` or downstream consumers.
-    fn build_no_drain(&self, trunc_times: bool) -> Vec<(f64, f64)> {
+    ///
+    /// When `drain_until_break_start` is true (osu!stable pre-v8 beatmaps),
+    /// each valid break starts at `b0` instead of the preceding object's end
+    /// so `[prev_obj.end, break.start]` continues draining.
+    fn build_no_drain(&self, trunc_times: bool, drain_until_break_start: bool) -> Vec<(f64, f64)> {
         let mut raw: Vec<(f64, f64)> = Vec::new();
         for &(b0, b1) in &self.breaks {
-            let p0 = self
+            let prev_end = self
                 .objects
                 .iter()
                 .map(|o| if trunc_times { o.end_time.trunc() } else { o.end_time })
                 .filter(|&t| t <= b0)
                 .fold(f64::NEG_INFINITY, f64::max);
+            let p0 = if drain_until_break_start {
+                if prev_end.is_finite() {
+                    if trunc_times { b0.trunc() } else { b0 }
+                } else {
+                    f64::NEG_INFINITY
+                }
+            } else {
+                prev_end
+            };
             let p1 = self
                 .objects
                 .iter()
@@ -2918,7 +2935,7 @@ impl Engine {
                 .map(|o| o.end_time.trunc())
                 .unwrap_or(0.0);
 
-            let no_drain = self.build_no_drain(true);
+            let no_drain = self.build_no_drain(true, self.beatmap_version < 8);
 
             let spinner_ratio = h::difficulty_range(self.od, 3.0, 5.0, 7.5);
             let mut objs: Vec<h::StableHealthObject> = Vec::with_capacity(self.objects.len());
@@ -2958,7 +2975,13 @@ impl Engine {
             }
 
             let (passive_drain, hp_mult_normal, hp_mult_combo_end) =
-                h::compute_drain_rate_stable(&objs, drain_start, &self.breaks, self.hp_drain);
+                h::compute_drain_rate_stable_for_version(
+                    &objs,
+                    drain_start,
+                    &self.breaks,
+                    self.hp_drain,
+                    self.beatmap_version,
+                );
             let drain_rate = if self.half_time {
                 passive_drain * 0.75
             } else {
@@ -2978,7 +3001,15 @@ impl Engine {
             let mut hp = 1.0f64;
             let mut prev_t = drain_start;
             let mut failed = false;
-            let mut recoveries: u8 = if self.easy && !self.sudden_death && !self.perfect { 2 } else { 0 };
+            // `danser-go` `ruleset.go`: NoFail (and Relax/Autopilot on stable)
+            // short-circuit fail handling before EZ extra lives are consulted.
+            let cannot_fail = self.no_fail || self.relax || self.autopilot;
+            let mut recoveries: u8 =
+                if self.easy && !cannot_fail && !self.sudden_death && !self.perfect {
+                    2
+                } else {
+                    0
+                };
             let mut current_katu = 0u32;
             let mut current_bad = 0u32;
             let mut judged_top = vec![false; self.objects.len()];
@@ -3039,7 +3070,11 @@ impl Engine {
 
                 hp = (hp + amount).clamp(0.0, 1.0);
                 let is_bonus_judgement = e.label == "stick" || is_spinner_spin || h::is_bonus(e.result);
-                if hp <= 1e-7 && !is_bonus_judgement && e.result != HitResult::IgnoreHit {
+                if !cannot_fail
+                    && hp <= 1e-7
+                    && !is_bonus_judgement
+                    && e.result != HitResult::IgnoreHit
+                {
                     if recoveries > 0 {
                         recoveries -= 1;
                         hp = (hp + 0.8).clamp(0.0, 1.0);
@@ -3061,7 +3096,7 @@ impl Engine {
         // No-drain periods: `PeriodTracker` over `beatmap.Breaks` - each
         // break widens to the surrounding object gap
         // (`[last object end <= break.start, first object start >= break.end]`).
-        let no_drain = self.build_no_drain(false);
+        let no_drain = self.build_no_drain(false, false);
 
         let mut info = crate::health::HealthInfo {
             drain_start,
@@ -3190,7 +3225,15 @@ impl Engine {
         let mut prev_t = drain_start;
         let mut combo_result = 2u8; // ComboResult: None=0 < Good=1 < Perfect=2
         let mut failed = false;
-        let mut recoveries: u8 = if self.easy && !self.sudden_death && !self.perfect { 2 } else { 0 };
+        // `Player.CheckModsAllowFailure`: `ModNoFail.PerformFail()` returns false
+        // and short-circuits `ModEasyWithExtraLives.PerformFail()`.
+        let cannot_fail = self.no_fail;
+        let mut recoveries: u8 =
+            if self.easy && !cannot_fail && !self.sudden_death && !self.perfect {
+                2
+            } else {
+                0
+            };
 
         for e in &self.timeline {
             let ev_t = e.time.max(prev_t);
@@ -3245,10 +3288,15 @@ impl Engine {
             // `CheckDefaultFailCondition` (bonus-max judgements and IgnoreHit exempt;
             // `Precision.AlmostBigger(0, hp)` uses 1e-7 tolerance).
             let is_bonus_judgement = e.label == "stick" || h::is_bonus(e.result);
-            if hp <= 1e-7 && !is_bonus_judgement && e.result != HitResult::IgnoreHit {
+            if !cannot_fail
+                && hp <= 1e-7
+                && !is_bonus_judgement
+                && e.result != HitResult::IgnoreHit
+            {
                 if recoveries > 0 {
                     recoveries -= 1;
-                    hp = (hp + 0.8).clamp(0.0, 1.0);
+                    // `ModEasyWithExtraLives.PerformFail`: `health.Value = health.MaxValue`.
+                    hp = 1.0;
                 } else {
                     failed = true;
                 }
@@ -4559,22 +4607,78 @@ SliderTickRate:1
             let nm_h = nm.build_health();
             assert!(nm_h.failed, "NM classic={classic} must fail on first HP zero");
 
-            // EZ recovers +0.8 on first 2 HP zeros, surviving until the 3rd HP zero.
+            // Stable EZ recovers +0.8 on first 2 HP zeros (survives 12 misses, fails on 13th);
+            // Lazer EZ restores to full 1.0 (survives 14 misses, fails on 15th).
             let ez_mods = Mods::from_legacy(crate::mods::legacy_bits::EASY, classic).unwrap();
             let ez_diff = crate::process::apply_difficulty_mods(map.difficulty, false, true);
             let mut ez = Engine::new(crate::process::process(&map, ez_diff, ez_mods.classic_slider_behaviour, false), &ez_mods);
             ez.hp_drain = 10.0; // miss = -0.2 each
-            // 5 misses -> 0 -> +0.8 (1st recovery) -> 4 misses -> 0 -> +0.8 (2nd recovery) -> 4 misses -> 0 (fail!)
-            ez.timeline = (0..12).map(|i| miss_entry(i.min(3), 1000.0 + i as f64 * 10.0)).collect();
+            let survive_n = if classic { 12 } else { 14 };
+            let second_zero = if classic { 8 } else { 9 };
+            ez.timeline = (0..survive_n).map(|i| miss_entry(i.min(3), 1000.0 + i as f64 * 10.0)).collect();
             let h_survive = ez.build_health();
-            assert!(!h_survive.failed, "EZ classic={classic} should survive after 2 recoveries (12 misses)");
-            assert!(h_survive.events[4].1 > 0.7, "expected +0.8 recovery on 1st zero, got {}", h_survive.events[4].1);
-            assert!(h_survive.events[8].1 > 0.7, "expected +0.8 recovery on 2nd zero, got {}", h_survive.events[8].1);
+            assert!(!h_survive.failed, "EZ classic={classic} should survive after 2 recoveries ({survive_n} misses)");
+            if classic {
+                assert!(h_survive.events[4].1 > 0.7 && h_survive.events[4].1 < 0.85, "stable 1st recovery ~0.8, got {}", h_survive.events[4].1);
+                assert!(h_survive.events[second_zero].1 > 0.7 && h_survive.events[second_zero].1 < 0.85, "stable 2nd recovery ~0.8, got {}", h_survive.events[second_zero].1);
+            } else {
+                assert!((h_survive.events[4].1 - 1.0).abs() < 1e-9, "lazer 1st recovery must be 1.0, got {}", h_survive.events[4].1);
+                assert!((h_survive.events[second_zero].1 - 1.0).abs() < 1e-9, "lazer 2nd recovery must be 1.0, got {}", h_survive.events[second_zero].1);
+            }
 
-            ez.timeline.push(miss_entry(3, 1120.0));
+            ez.timeline.push(miss_entry(3, 1000.0 + survive_n as f64 * 10.0));
             let h_fail = ez.build_health();
             assert!(h_fail.failed, "EZ classic={classic} must fail on 3rd HP zero");
+
+            // EZ + NF (both stable and lazer) short-circuits fail and does NOT consume/apply EZ recoveries.
+            let eznf_mods = Mods::from_legacy(
+                crate::mods::legacy_bits::EASY | crate::mods::legacy_bits::NOFAIL,
+                classic,
+            ).unwrap();
+            let mut eznf = Engine::new(crate::process::process(&map, ez_diff, eznf_mods.classic_slider_behaviour, false), &eznf_mods);
+            eznf.hp_drain = 10.0;
+            eznf.timeline = (0..15).map(|i| miss_entry(i.min(3), 1000.0 + i as f64 * 10.0)).collect();
+            let h_eznf = eznf.build_health();
+            assert!(!h_eznf.failed, "EZ+NF classic={classic} must never fail");
+            assert!(h_eznf.events[4].1 <= 1e-7, "EZ+NF classic={classic} must stay at 0 HP without recovery, got {}", h_eznf.events[4].1);
+            assert!(h_eznf.events[14].1 <= 1e-7);
         }
+
+        // Stable EZ + RX also short-circuits fail and does NOT trigger EZ recovery.
+        let ezrx_mods = Mods::from_legacy(
+            crate::mods::legacy_bits::EASY | crate::mods::legacy_bits::RELAX,
+            true,
+        ).unwrap();
+        let ez_diff = crate::process::apply_difficulty_mods(map.difficulty, false, true);
+        let mut ezrx = Engine::new(crate::process::process(&map, ez_diff, ezrx_mods.classic_slider_behaviour, false), &ezrx_mods);
+        ezrx.hp_drain = 10.0;
+        ezrx.timeline = (0..15).map(|i| miss_entry(i.min(3), 1000.0 + i as f64 * 10.0)).collect();
+        let h_ezrx = ezrx.build_health();
+        assert!(!h_ezrx.failed, "stable EZ+RX must never fail");
+        assert!(h_ezrx.events[4].1 <= 1e-7, "stable EZ+RX must stay at 0 HP without recovery, got {}", h_ezrx.events[4].1);
+    }
+
+    #[test]
+    fn old_beatmap_break_keeps_pre_break_drain_in_stable_only() {
+        let make_map = |ver: i32| {
+            format!(
+                "osu file format v{ver}\n\
+                 [General]\nMode: 0\n\
+                 [Events]\n2,2000,4000\n\
+                 [Difficulty]\nHPDrainRate:5\nCircleSize:4\nOverallDifficulty:5\nApproachRate:9\n\
+                 [TimingPoints]\n0,500,4,1,0,100,1,0\n\
+                 [HitObjects]\n100,100,1000,1,0,0:0:0:0:\n200,100,5000,1,0,0:0:0:0:\n"
+            )
+        };
+        let v7_stable = run_map(&make_map(7), 0, true, &[]);
+        assert_eq!(v7_stable.health.no_drain, vec![(2000.0, 5000.0)]);
+
+        let v14_stable = run_map(&make_map(14), 0, true, &[]);
+        assert_eq!(v14_stable.health.no_drain, vec![(1000.0, 5000.0)]);
+
+        // Lazer intentionally does NOT emulate pre-v8 break draining.
+        let v7_lazer = run_map(&make_map(7), 0, false, &[]);
+        assert_eq!(v7_lazer.health.no_drain, vec![(1000.0, 5000.0)]);
     }
 
     #[test]

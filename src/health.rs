@@ -107,12 +107,27 @@ pub fn increase_for_stable(
 /// osu!stable `HealthProcessor.CalculateRate` (ported from `danser-go`
 /// `app/rulesets/osu/healthprocessor.go`), normalized to `MaxHp = 200.0`.
 ///
+/// Uses `beatmap_version = 14` (v8+ break semantics). Use
+/// [`compute_drain_rate_stable_for_version`] to match pre-v8 beatmaps where
+/// `[prev_obj.end, break.start]` continues draining.
+///
 /// Returns `(passive_drain_per_ms, hp_mult_normal, hp_mult_combo_end)`.
 pub fn compute_drain_rate_stable(
     objects: &[StableHealthObject],
     drain_start: f64,
     breaks: &[(f64, f64)],
     hp_drain: f64,
+) -> (f64, f64, f64) {
+    compute_drain_rate_stable_for_version(objects, drain_start, breaks, hp_drain, 14)
+}
+
+/// Version-aware variant of [`compute_drain_rate_stable`].
+pub fn compute_drain_rate_stable_for_version(
+    objects: &[StableHealthObject],
+    drain_start: f64,
+    breaks: &[(f64, f64)],
+    hp_drain: f64,
+    beatmap_version: i32,
 ) -> (f64, f64, f64) {
     if objects.is_empty() {
         return (0.00025, 1.0, 1.0);
@@ -144,16 +159,29 @@ pub fn compute_drain_rate_stable(
         };
 
         for obj in objects {
+            let mut break_time = 0.0f64;
+            let mut break_cursor = last_time;
             while current_break < breaks.len() && breaks[current_break].1 <= obj.start {
-                if breaks[current_break].0 >= last_time {
-                    // Match `danser-go` v8+ (`healthprocessor.go`): skip up to the
-                    // break's end so `[pause.End, obj.start]` continues draining.
-                    last_time = breaks[current_break].1;
+                let (b0, b1) = breaks[current_break];
+                if b0 >= last_time {
+                    if beatmap_version < 8 {
+                        // Match `danser-go` v < 8 (`healthprocessor.go`):
+                        // subtract only the break length so both `[last_time, b0]`
+                        // and `[b1, obj.start]` drain.
+                        if b1 > break_cursor {
+                            break_time += b1 - b0.max(break_cursor);
+                            break_cursor = b1;
+                        }
+                    } else {
+                        // Match `danser-go` v8+ (`healthprocessor.go`): skip up to the
+                        // break's end so `[pause.End, obj.start]` continues draining.
+                        last_time = b1;
+                    }
                 }
                 current_break += 1;
             }
 
-            let pre = passive_drain * (obj.start - last_time).max(0.0);
+            let pre = passive_drain * (obj.start - (last_time + break_time)).max(0.0);
             add_hp(-pre, &mut current_hp, &mut current_hp_uncapped);
             last_time = obj.end;
 
@@ -601,5 +629,11 @@ mod tests {
         let (drain_full_break, _, _) = compute_drain_rate_stable(&objs_gap, 500.0, &[(1500.0, 9500.0)], 5.0);
         assert!(drain_short_break > drain_no_break);
         assert!(drain_full_break > drain_short_break);
+
+        // Pre-v8 beatmaps drain during [prev_end, break_start] as well as [break_end, obj_start],
+        // so the solver yields a lower passive drain than v8+ when there is a pre-break gap.
+        let (drain_v7, _, _) = compute_drain_rate_stable_for_version(&objs_gap, 500.0, &[(4000.0, 7000.0)], 5.0, 7);
+        let (drain_v8, _, _) = compute_drain_rate_stable_for_version(&objs_gap, 500.0, &[(4000.0, 7000.0)], 5.0, 8);
+        assert!(drain_v7 < drain_v8, "expected drain_v7 ({drain_v7}) < drain_v8 ({drain_v8})");
     }
 }
