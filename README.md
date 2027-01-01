@@ -31,6 +31,7 @@ cargo build --release
 - **谱面**：v4 ~ v14 与 lazer 格式（v128+）。
 - **回放与 Mod**：stable / lazer 原生回放，支持 `DT/NC/HT/HR/EZ/HD/FL/RX/AP/AT/SO/SD/PF/NF` 以及 `AL/SG`（`InputBlockingMod`），并提供 `Engine::set_score_multiplier` 供宿主传入 `TC/BL` 倍率。
 - **不实现**：PP 计算（由下游 `rosu-pp` 处理）。
+- **旧版 lazer 与 `.osr` 边界说明**：Lazer 判定窗口按现行版本（`2025.710.0-lazer` / commit `0f078ee5` 起引入的 `floor(...) - 0.5`）实现；早于该版本的旧 lazer 回放（通常 `version <= 30000016` 且时间戳早于 `2025-07-10`，或尾部 `SoloScoreInfo` 中 `client_version` 为空/早于 `2025.710.0`）沿用旧窗口，整数毫秒边界音符可能差 300/100，不做历史版本分支兼容。另因 `.osr` 60Hz 光标采样与整数毫秒量化，极少数亚像素/亚毫秒滑条尾边界无法仅凭 `.osr` 还原实机高帧率状态。
 
 ## 核心特性
 
@@ -55,7 +56,7 @@ src/
 
 ## 验证
 
-- 单元测试：`osu-replay-judge` **55/55 passed**；`osu-parse` **113/113 passed**。
+- 单元测试：`osu-replay-judge` **58/58 passed**；`osu-parse` **115/115 passed**。
 - 原版对照：167 组回放（283,863 个事件）逐事件零差异，详见 [TESTING.md](TESTING.md) 与 [COMPARISON.md](COMPARISON.md)。
 
 ## 许可

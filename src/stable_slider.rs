@@ -19,6 +19,7 @@ const CIRARC_DETAIL: f32 = 0.125;
 
 pub(crate) struct StableSliderTiming {
     pub end_time: f64,
+    pub tail_end_time: f64,
     pub repeat_times: Vec<f64>,
 }
 
@@ -33,11 +34,6 @@ fn mul87(a: f32, b: f32) -> f32 {
 }
 
 #[inline]
-fn div87(a: f32, b: f32) -> f32 {
-    (a as f64 / b as f64) as f32
-}
-
-#[inline]
 fn lensq87(v: Vec2) -> f32 {
     let x = v.x as f64;
     let y = v.y as f64;
@@ -48,17 +44,17 @@ fn lensq87(v: Vec2) -> f32 {
 fn dst87(a: Vec2, b: Vec2) -> f32 {
     let x = (b.x - a.x) as f64;
     let y = (b.y - a.y) as f64;
-    ((x * x + y * y) as f32).sqrt()
+    (x * x + y * y).sqrt() as f32
 }
 
 #[inline]
 fn nor87(v: Vec2) -> Vec2 {
-    let length = lensq87(v);
-    if length < 1e-6 {
+    let len_sq = (v.x as f64) * (v.x as f64) + (v.y as f64) * (v.y as f64);
+    if (len_sq as f32) < 1e-6 {
         return v;
     }
-    let scale = div87(1.0, length.sqrt());
-    Vec2::new(mul87(v.x, scale), mul87(v.y, scale))
+    let len = len_sq.sqrt() as f32;
+    Vec2::new(v.x / len, v.y / len)
 }
 
 #[inline]
@@ -294,9 +290,13 @@ pub(crate) fn compute_stable_slider_timing(
     hard_rock: bool,
     fallback_end_time: f64,
 ) -> StableSliderTiming {
-    let fallback = || StableSliderTiming {
-        end_time: fallback_end_time.trunc(),
-        repeat_times: Vec::new(),
+    let fallback = || {
+        let end = fallback_end_time.trunc();
+        StableSliderTiming {
+            end_time: end,
+            tail_end_time: end,
+            repeat_times: Vec::new(),
+        }
     };
 
     if path.control_points.is_empty() || span_count == 0 || !velocity.is_finite() || velocity <= 0.0 {
@@ -383,33 +383,41 @@ pub(crate) fn compute_stable_slider_timing(
         custom_lengths.push(length64 - prev_l);
     }
 
-    // Accumulate `EndTime` across all spans (`slider.go:466-499`).
+    // Accumulate `EndTime` per segment (`slider.go:466-499`) and total float32
+    // scoring distance separately so `SliderEnd` (`tail_end_time - 36`) matches
+    // osu!stable's `StartTime + floor(float32(scoringLengthTotal) / velocity)`
+    // even when segment-summed `EndTime` differs by 1ms.
     let mut cur_time = start_time;
     let mut end_time = start_time.floor();
+    let mut total_sd = 0.0f64;
+    let mut repeat_times = Vec::with_capacity(span_count.saturating_sub(1));
     for span in 0..span_count {
         let reverse = span % 2 == 1;
         if reverse {
             for &cl in custom_lengths.iter().rev() {
-                cur_time += (cl as f32 as f64) / velocity;
+                let clf = cl as f32 as f64;
+                cur_time += clf / velocity;
                 end_time = cur_time.floor();
+                total_sd += clf;
             }
         } else {
             for &cl in &custom_lengths {
-                cur_time += (cl as f32 as f64) / velocity;
+                let clf = cl as f32 as f64;
+                cur_time += clf / velocity;
                 end_time = cur_time.floor();
+                total_sd += clf;
             }
         }
+        if span + 1 < span_count {
+            let rt = start_time + ((total_sd as f32 as f64) / velocity).floor();
+            repeat_times.push(rt);
+        }
     }
-
-    let span_cl_sum: f64 = custom_lengths.iter().sum();
-    let mut repeat_times = Vec::with_capacity(span_count.saturating_sub(1));
-    for span in 0..span_count.saturating_sub(1) {
-        let rt = start_time + ((((span + 1) as f64 * span_cl_sum) as f32 as f64) / velocity).floor();
-        repeat_times.push(rt);
-    }
+    let tail_end_time = start_time + ((total_sd as f32 as f64) / velocity).floor();
 
     StableSliderTiming {
         end_time,
+        tail_end_time,
         repeat_times,
     }
 }
