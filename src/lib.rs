@@ -15,3 +15,4 @@ pub mod auto;
 pub mod engine;
 pub mod health;
 pub mod score;
+mod stable_slider;

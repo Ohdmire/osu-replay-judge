@@ -160,6 +160,10 @@ struct SliderRuntime {
     stable_down_button: u8,
     /// Timestamp when stable slider tracking last started.
     slide_start: Option<f64>,
+    /// osu!stable (`danser-go`) polyline-derived slider EndTime (floored ms).
+    stable_end_time: f64,
+    /// osu!stable (`danser-go`) polyline-derived repeat timestamps (floored ms).
+    stable_repeat_times: Vec<f64>,
 }
 
 #[derive(Default)]
@@ -486,13 +490,39 @@ impl Engine {
                 _ => (0, Vec::new()),
             };
 
+            let slider = match &obj.kind {
+                ProcKind::Slider { path, velocity, span_count, .. }
+                    if mods.classic && mods.classic_slider_behaviour =>
+                {
+                    let timing = crate::stable_slider::compute_stable_slider_timing(
+                        obj.start_time,
+                        obj.position,
+                        path,
+                        *velocity,
+                        *span_count,
+                        mods.hard_rock,
+                        obj.end_time,
+                    );
+                    SliderRuntime {
+                        stable_end_time: timing.end_time,
+                        stable_repeat_times: timing.repeat_times,
+                        ..SliderRuntime::default()
+                    }
+                }
+                ProcKind::Slider { .. } => SliderRuntime {
+                    stable_end_time: obj.end_time.trunc(),
+                    ..SliderRuntime::default()
+                },
+                _ => SliderRuntime::default(),
+            };
+
             runtime.push(ObjectRuntime {
                 judged: false,
                 result: None,
                 nested_judged: vec![false; nested_len],
                 nested_results: vec![None; nested_len],
                 container_order,
-                slider: SliderRuntime::default(),
+                slider,
                 spinner: match &obj.kind {
                     ProcKind::Spinner { .. } => {
                         Some(SpinnerRuntime::new(obj.start_time, obj.end_time, beatmap.difficulty.od as f64))
@@ -1383,7 +1413,12 @@ impl Engine {
         for &g in &processed {
             if !self.runtime[g].judged {
                 if g != obj_idx {
-                    if self.objects[g].end_time + 3.0 < target_start {
+                    let g_end = if matches!(self.objects[g].kind, ProcKind::Slider { .. }) {
+                        self.runtime[g].slider.stable_end_time
+                    } else {
+                        self.objects[g].end_time
+                    };
+                    if g_end + 3.0 < target_start {
                         return ClickAction::Shake;
                     }
                 } else {
@@ -1582,7 +1617,7 @@ impl Engine {
                 .enumerate()
                 .filter(|&(i, n)| n.kind != NestedKind::Head && !self.runtime[obj_idx].nested_judged[i])
                 .find_map(|(i, n)| {
-                    let pt = stable_nested_point_time(obj, n);
+                    let pt = stable_nested_point_time(obj, n, &self.runtime[obj_idx].slider);
                     if pt <= t { Some((i, pt)) } else { None }
                 })
         };
@@ -1621,7 +1656,7 @@ impl Engine {
         }
 
         let start_i = self.objects[obj_idx].start_time.trunc() as i64;
-        let end_i = self.objects[obj_idx].end_time.trunc() as i64;
+        let end_i = self.runtime[obj_idx].slider.stable_end_time as i64;
         let t_i = t as i64;
 
         // `Slider.processHeadMiss` (`danser-go` `slider.go:425-451`):
@@ -3484,15 +3519,23 @@ fn nested_of(obj: &ProcObject) -> &[crate::process::NestedObj] {
     }
 }
 
-fn stable_nested_point_time(obj: &ProcObject, nested: &crate::process::NestedObj) -> f64 {
+fn stable_nested_point_time(
+    obj: &ProcObject,
+    nested: &crate::process::NestedObj,
+    slider: &SliderRuntime,
+) -> f64 {
     match nested.kind {
         NestedKind::Tail => {
             let start_i = obj.start_time.trunc() as i64;
-            let end_i = obj.end_time.trunc() as i64;
-            let dur_i = (obj.end_time - obj.start_time).trunc() as i64;
-            (start_i + dur_i / 2).max(end_i - 36) as f64
+            let end_i = slider.stable_end_time as i64;
+            (start_i + (end_i - start_i) / 2).max(end_i - 36) as f64
         }
-        NestedKind::Tick | NestedKind::Repeat => nested.time.trunc(),
+        NestedKind::Repeat => slider
+            .stable_repeat_times
+            .get(nested.span_index)
+            .copied()
+            .unwrap_or_else(|| nested.time.trunc()),
+        NestedKind::Tick => nested.time.trunc(),
         NestedKind::Head => obj.start_time.trunc(),
     }
 }
@@ -5079,5 +5122,116 @@ SliderTickRate:1
             let rem = (s.time / SIXTY_FRAME_TIME).fract().abs();
             assert!(rem < 1e-6 || (1.0 - rem) < 1e-6, "off-grid 60Hz snapshot time {}", s.time);
         }
+    }
+
+    #[test]
+    fn stable_slider_polyline_end_time_hits_tail_on_4809258579_730() {
+        // Score 4809258579 slider #730: L|250:180, 3 spans, len 36, start=81750.
+        // Trimmed float32 Dst87 length = 35.99999237 -> raw end 81974.99995 -> floor 81974 (tail 81938).
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:9
+ApproachRate:9.4
+SliderMultiplier:1.8
+SliderTickRate:0.5
+[TimingPoints]
+75000,300,4,1,1,80,1,0
+75600,-125,4,1,1,80,0,0
+[HitObjects]
+214,169,81750,2,0,L|250:180,3,36,10|0|0|0,1:2|1:0|1:0|1:0,1:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 81700.0, position: (214.0, 169.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 81761.0, position: (214.0, 169.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 81840.0, position: (248.0, 179.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 81915.0, position: (238.5, 161.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 81938.0, position: (252.5, 154.4), left: false, right: true, smoke: false },
+            ReplayFrame { time: 81946.0, position: (259.4, 149.5), left: false, right: false, smoke: false },
+            ReplayFrame { time: 81974.0, position: (276.6, 132.0), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 64, true, &frames);
+        assert_eq!(e.runtime[0].slider.stable_end_time, 81974.0);
+        assert_eq!(e.score.get_count(HitResult::SmallTickHit), 1);
+        assert_eq!(e.score.get_count(HitResult::Great), 1);
+    }
+
+    #[test]
+    fn stable_slider_polyline_end_time_hits_tail_on_4809258579_1258() {
+        // Score 4809258579 slider #1258: P|351:323|332:334, 3 spans, len 40.5, start=153900.
+        // Trimmed stable circular-arc length = 40.49999523 -> floor 154124 (tail 154088).
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:9
+ApproachRate:9.4
+SliderMultiplier:1.8
+SliderTickRate:0.5
+[TimingPoints]
+75000,300,4,1,1,80,1,0
+152681,-111.111111111111,4,1,1,85,0,0
+[HitObjects]
+372,314,153900,2,0,P|351:323|332:334,3,40.5,8|0|0|0,1:1|1:0|1:0|1:0,1:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 153850.0, position: (372.0, 314.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 153884.0, position: (376.4, 313.1), left: true, right: false, smoke: false },
+            ReplayFrame { time: 153900.0, position: (376.4, 313.9), left: true, right: false, smoke: false },
+            ReplayFrame { time: 153974.0, position: (366.1, 313.9), left: true, right: false, smoke: false },
+            ReplayFrame { time: 154049.0, position: (332.2, 331.1), left: true, right: false, smoke: false },
+            ReplayFrame { time: 154064.0, position: (315.8, 340.5), left: true, right: false, smoke: false },
+            ReplayFrame { time: 154088.0, position: (286.8, 356.8), left: true, right: false, smoke: false },
+            ReplayFrame { time: 154110.0, position: (263.1, 370.3), left: false, right: false, smoke: false },
+            ReplayFrame { time: 154124.0, position: (249.6, 377.7), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 64, true, &frames);
+        assert_eq!(e.runtime[0].slider.stable_end_time, 154124.0);
+        assert_eq!(e.score.get_count(HitResult::SmallTickHit), 1);
+        assert_eq!(e.score.get_count(HitResult::Great), 1);
+    }
+
+    #[test]
+    fn stable_slider_polyline_end_time_keeps_151725_on_4809258579_1235() {
+        // Score 4809258579 slider #1235: P|172:70|162:95, 3 spans, len 36, start=151500.
+        // Trimmed stable circular-arc length = 36.00000286 -> floor 151725 (tail 151689),
+        // so releasing at 151689 still drops the tail.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:9
+ApproachRate:9.4
+SliderMultiplier:1.8
+SliderTickRate:0.5
+[TimingPoints]
+75000,300,4,1,1,80,1,0
+132600,-125,4,1,1,80,0,0
+[HitObjects]
+174,51,151500,6,0,P|172:70|162:95,3,36,12|4|4|4,2:1|2:3|2:3|2:3,1:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 151450.0, position: (174.0, 51.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 151491.0, position: (174.0, 51.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 151575.0, position: (162.0, 85.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 151650.0, position: (147.8, 74.3), left: false, right: true, smoke: false },
+            ReplayFrame { time: 151688.0, position: (117.5, 118.5), left: false, right: true, smoke: false },
+            ReplayFrame { time: 151689.0, position: (115.1, 122.1), left: false, right: false, smoke: false },
+            ReplayFrame { time: 151725.0, position: (97.5, 154.0), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 64, true, &frames);
+        assert_eq!(e.runtime[0].slider.stable_end_time, 151725.0);
+        assert_eq!(e.score.get_count(HitResult::SmallTickMiss), 1);
+        assert_eq!(e.score.get_count(HitResult::Ok), 1);
     }
 }
