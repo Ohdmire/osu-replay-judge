@@ -58,4 +58,6 @@ src/
 - 单元测试：`osu-replay-judge` **55/55 passed**；`osu-parse` **113/113 passed**。
 - 原版对照：167 组回放（283,863 个事件）逐事件零差异，详见 [TESTING.md](TESTING.md) 与 [COMPARISON.md](COMPARISON.md)。
 
-MIT
+## 许可
+
+[MIT](LICENSE)
