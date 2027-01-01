@@ -1,11 +1,14 @@
 use osu_replay_judge::{
-    beatmap, engine::Engine, mods::{legacy_bits, Mods}, process, replay, score::hit_result_ext, score::HitResult,
+    beatmap,
+    engine::{Engine, InputBlockMode},
+    mods::{legacy_bits, Mods},
+    process, replay, score::hit_result_ext, score::HitResult,
 };
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: osu_replay_judge <beatmap.osu> [<replay.osr>] [--auto] [--mods <bits>] [--mode classic|lazer] [--timeline <file>] [--json]");
+        eprintln!("usage: osu_replay_judge <beatmap.osu> [<replay.osr>] [--auto] [--mods <bits>] [--mode classic|lazer] [--al|--sg] [--timeline <file>] [--json]");
         std::process::exit(2);
     }
 
@@ -14,6 +17,8 @@ fn main() {
     let mut auto_mode = false;
     let mut mod_bits_override: Option<u32> = None;
     let mut force_mode: Option<String> = None;
+    let mut input_block_al = false;
+    let mut input_block_sg = false;
     let mut timeline_path: Option<String> = None;
     let mut json = false;
 
@@ -29,6 +34,8 @@ fn main() {
                 i += 1;
                 force_mode = args.get(i).cloned();
             }
+            "--al" => input_block_al = true,
+            "--sg" => input_block_sg = true,
             "--timeline" => {
                 i += 1;
                 timeline_path = args.get(i).cloned();
@@ -45,8 +52,13 @@ fn main() {
         i += 1;
     }
 
+    if input_block_al && input_block_sg {
+        eprintln!("error: --al and --sg are mutually exclusive");
+        std::process::exit(2);
+    }
+
     if !auto_mode && replay_path.is_none() {
-        eprintln!("usage: osu_replay_judge <beatmap.osu> <replay.osr> [--mode classic|lazer] [--timeline <file>] [--json]");
+        eprintln!("usage: osu_replay_judge <beatmap.osu> <replay.osr> [--mode classic|lazer] [--al|--sg] [--timeline <file>] [--json]");
         std::process::exit(2);
     }
 
@@ -110,7 +122,16 @@ fn main() {
     let difficulty = process::apply_difficulty_mods(map.difficulty, mods.hard_rock, mods.easy);
     let processed = process::process(&map, difficulty, classic, mods.hard_rock);
 
+    let input_block = if input_block_al {
+        InputBlockMode::Alternate
+    } else if input_block_sg {
+        InputBlockMode::SingleTap
+    } else {
+        InputBlockMode::None
+    };
+
     let mut engine = Engine::new(processed, &mods);
+    engine.set_input_block_mode(input_block);
     engine.set_base_difficulty(map.difficulty.hp, map.difficulty.od, map.difficulty.cs);
     engine.set_legacy_replay_version(header_version);
     engine.run(&frames);

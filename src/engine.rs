@@ -73,6 +73,16 @@ pub enum Action {
     Right,
 }
 
+/// Input-blocking conversion mod (`OsuModAlternate` / `OsuModSingleTap`,
+/// `InputBlockingMod.cs`). Lazer-only; incompatible with Classic/Relax/Autoplay.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum InputBlockMode {
+    #[default]
+    None,
+    Alternate,
+    SingleTap,
+}
+
 /// One visual "note lock" shake, produced when a press is rejected with
 /// `ClickAction::Shake` (`DrawableHitCircle.CheckForResult` /
 /// `DrawableExtensions.Shake`). The renderer replays the 120ms
@@ -387,6 +397,14 @@ pub struct Engine {
     pub snapshots: Vec<FrameSnap>,
     /// Health processor output (filled at the end of `run`).
     pub health: crate::health::HealthInfo,
+    input_block_mode: InputBlockMode,
+    non_gameplay_periods: Vec<(f64, f64)>,
+    last_accepted_action: Option<Action>,
+    /// Blocked rising edges under `AL` (`OsuModAlternate`) / `SG`
+    /// (`OsuModSingleTap`), in time order. `InputBlockingMod` triggers
+    /// `ruleset.Cursor.FlashColour(Colour4.Red, 1000, Easing.OutQuint)` and
+    /// blocks `HitReceptor`, `OsuCursorContainer`, and `CursorRippleVisualiser`.
+    pub blocked_presses: Vec<(f64, Action)>,
 }
 
 /// Slider path position at overall slider progress [0..1], mirroring the
@@ -454,6 +472,38 @@ fn interpolate_cursor(frames: &[ReplayFrame], next_frame: usize, t: f64) -> Vec2
         }
         None => Vec2::new(start.position.0, start.position.1),
     }
+}
+
+/// Builds `InputBlockingMod.nonGameplayPeriods`: the intro period up to
+/// `first_object_valid_time - 1`, plus each raw `[Events]` break up to the
+/// first object with `start_time >= break.end`. Only circles subtract
+/// `windows.meh`; sliders and spinners return `HitWindows.Empty` (`0.0`).
+fn build_non_gameplay_periods(
+    objects: &[ProcObject],
+    breaks: &[(f64, f64)],
+    windows: HitWindows,
+) -> Vec<(f64, f64)> {
+    let Some(first) = objects.first() else {
+        return Vec::new();
+    };
+    let valid_judgement_time = |obj: &ProcObject| -> f64 {
+        match obj.kind {
+            ProcKind::Circle => obj.start_time - windows.meh,
+            ProcKind::Slider { .. } | ProcKind::Spinner { .. } => obj.start_time,
+        }
+    };
+
+    let mut periods = Vec::with_capacity(1 + breaks.len());
+    periods.push((f64::NEG_INFINITY, valid_judgement_time(first) - 1.0));
+    for &(b_start, b_end) in breaks {
+        if let Some(next_obj) = objects.iter().find(|h| h.start_time >= b_end) {
+            let end = valid_judgement_time(next_obj) - 1.0;
+            if end >= b_start {
+                periods.push((b_start, end));
+            }
+        }
+    }
+    periods
 }
 
 impl Engine {
@@ -638,6 +688,10 @@ impl Engine {
             presses: Vec::new(),
             snapshots: Vec::new(),
             health: crate::health::HealthInfo::default(),
+            input_block_mode: InputBlockMode::None,
+            non_gameplay_periods: Vec::new(),
+            last_accepted_action: None,
+            blocked_presses: Vec::new(),
         }
     }
 
@@ -659,6 +713,54 @@ impl Engine {
     /// `classic_display_score` stay exact.
     pub fn set_score_multiplier(&mut self, multiplier: f64) {
         self.score.score_multiplier = multiplier;
+    }
+
+    /// Configures `OsuModAlternate` (`AL`) / `OsuModSingleTap` (`SG`) input
+    /// blocking (`InputBlockingMod.cs`) before `run()`. Ignored for classic,
+    /// relax, and autoplay runs.
+    pub fn set_input_block_mode(&mut self, mode: InputBlockMode) {
+        self.input_block_mode = mode;
+        if mode != InputBlockMode::None {
+            self.non_gameplay_periods =
+                build_non_gameplay_periods(&self.objects, &self.breaks, self.windows);
+        } else {
+            self.non_gameplay_periods.clear();
+        }
+    }
+
+    #[inline]
+    fn input_blocking_active(&self) -> bool {
+        self.input_block_mode != InputBlockMode::None
+            && !self.is_legacy_replay
+            && !self.relax
+            && !self.autoplay
+    }
+
+    #[inline]
+    fn in_non_gameplay_period(&self, t: f64) -> bool {
+        self.non_gameplay_periods
+            .iter()
+            .any(|&(s, e)| t >= s && t <= e)
+    }
+
+    fn check_input_block(&mut self, t: f64, action: Action) -> bool {
+        if self.in_non_gameplay_period(t) {
+            return true;
+        }
+        let valid = match self.input_block_mode {
+            InputBlockMode::Alternate => self.last_accepted_action != Some(action),
+            InputBlockMode::SingleTap => {
+                self.last_accepted_action.is_none() || self.last_accepted_action == Some(action)
+            }
+            InputBlockMode::None => true,
+        };
+        if valid {
+            self.last_accepted_action = Some(action);
+            true
+        } else {
+            self.blocked_presses.push((t, action));
+            false
+        }
     }
 
     /// Sets the osu! client version from the `.osr` header.
@@ -895,6 +997,8 @@ impl Engine {
     // ------------------------------------------------------------------
 
     pub fn run(&mut self, frames: &[ReplayFrame]) {
+        self.last_accepted_action = None;
+        self.blocked_presses.clear();
         self.simulate_autoplay();
         if self.is_legacy_replay {
             self.score
@@ -1208,14 +1312,25 @@ impl Engine {
 
         for action in [Action::Left, Action::Right] {
             if new_pressed.contains(&action) && !self.pressed.contains(&action) {
+                // `KeyBindingContainer.PropagatePressed` adds to `pressedActions` BEFORE
+                // `InputInterceptor.OnPressed`, so `SliderInputManager` and `DrawableSpinner`
+                // still observe the held action even when gameplay press dispatch is blocked.
                 self.pressed.push(action);
-                self.dispatch_press(t, action);
+                if !self.input_blocking_active() || self.check_input_block(t, action) {
+                    self.dispatch_press(t, action);
+                }
             }
         }
     }
 
     fn tick_objects(&mut self, t: f64) {
         // Playfield.Update() runs after OsuInputManager and before HitObjectContainer children.
+        if self.input_blocking_active()
+            && self.last_accepted_action.is_some()
+            && self.in_non_gameplay_period(t)
+        {
+            self.last_accepted_action = None;
+        }
         if self.autopilot {
             self.update_autopilot(t);
         }
@@ -5233,5 +5348,286 @@ SliderTickRate:0.5
         assert_eq!(e.runtime[0].slider.stable_end_time, 151725.0);
         assert_eq!(e.score.get_count(HitResult::SmallTickMiss), 1);
         assert_eq!(e.score.get_count(HitResult::Ok), 1);
+    }
+
+    fn run_map_with_input_block(
+        osu_text: &str,
+        mods_bits: u32,
+        classic: bool,
+        mode: InputBlockMode,
+        frames: &[ReplayFrame],
+    ) -> Engine {
+        let map = beatmap::decode(osu_text).unwrap();
+        let mods = Mods::from_legacy(mods_bits, classic).unwrap();
+        let diff = crate::process::apply_difficulty_mods(map.difficulty, mods.hard_rock, mods.easy);
+        let processed = crate::process::process(&map, diff, mods.classic_slider_behaviour, mods.hard_rock);
+        let mut engine = Engine::new(processed, &mods);
+        engine.set_input_block_mode(mode);
+        engine.run(frames);
+        engine
+    }
+
+    fn frame(time: f64, x: f32, y: f32, left: bool, right: bool) -> ReplayFrame {
+        ReplayFrame { time, position: (x, y), left, right, smoke: false }
+    }
+
+    const FOUR_CIRCLES_MAP: &str = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,500,1,0,0:0:0:0:
+200,100,1000,1,0,0:0:0:0:
+300,100,1500,1,0,0:0:0:0:
+400,100,2000,1,0,0:0:0:0:
+";
+
+    const TWO_CIRCLES_MAP: &str = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,500,1,0,0:0:0:0:
+200,100,1000,1,0,0:0:0:0:
+";
+
+    const INTRO_CIRCLE_MAP: &str = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+";
+
+    const BREAK_CIRCLES_MAP: &str = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[Events]
+2,500,2000
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,500,1,0,0:0:0:0:
+500,100,2500,1,0,0:0:0:0:
+500,100,3000,1,0,0:0:0:0:
+";
+
+    #[test]
+    fn al_input_alternating() {
+        let frames = vec![
+            frame(500.0, 100.0, 100.0, true, false),
+            frame(501.0, 100.0, 100.0, false, false),
+            frame(1000.0, 200.0, 100.0, false, true),
+            frame(1001.0, 200.0, 100.0, false, false),
+            frame(1500.0, 300.0, 100.0, true, false),
+            frame(1501.0, 300.0, 100.0, false, false),
+            frame(2000.0, 400.0, 100.0, false, true),
+            frame(2001.0, 400.0, 100.0, false, false),
+        ];
+        let e = run_map_with_input_block(FOUR_CIRCLES_MAP, 0, false, InputBlockMode::Alternate, &frames);
+        assert_eq!(e.score.combo, 4);
+        assert!(e.blocked_presses.is_empty());
+    }
+
+    #[test]
+    fn al_input_singular() {
+        let frames = vec![
+            frame(500.0, 100.0, 100.0, true, false),
+            frame(501.0, 100.0, 100.0, false, false),
+            frame(1000.0, 200.0, 100.0, true, false),
+        ];
+        let e = run_map_with_input_block(TWO_CIRCLES_MAP, 0, false, InputBlockMode::Alternate, &frames);
+        assert_eq!(e.score.combo, 0);
+        assert_eq!(e.score.highest_combo, 1);
+        assert_eq!(e.blocked_presses, vec![(1000.0, Action::Left)]);
+    }
+
+    #[test]
+    fn al_input_singular_at_intro() {
+        let frames = vec![
+            frame(500.0, 200.0, 200.0, true, false),
+            frame(501.0, 200.0, 200.0, false, false),
+            frame(1000.0, 100.0, 100.0, true, false),
+        ];
+        let e = run_map_with_input_block(INTRO_CIRCLE_MAP, 0, false, InputBlockMode::Alternate, &frames);
+        assert_eq!(e.score.combo, 1);
+        assert!(e.blocked_presses.is_empty());
+    }
+
+    #[test]
+    fn al_input_singular_with_break() {
+        for press_before_second in [false, true] {
+            let mut frames = vec![
+                frame(450.0, 100.0, 100.0, true, false),
+                frame(451.0, 100.0, 100.0, false, false),
+            ];
+            if press_before_second {
+                frames.push(frame(2250.0, 300.0, 100.0, true, false));
+                frames.push(frame(2251.0, 300.0, 100.0, false, false));
+            }
+            frames.extend([
+                frame(2450.0, 500.0, 100.0, true, false),
+                frame(2451.0, 500.0, 100.0, false, false),
+                frame(2950.0, 500.0, 100.0, true, false),
+                frame(2951.0, 500.0, 100.0, false, false),
+            ]);
+            let e = run_map_with_input_block(BREAK_CIRCLES_MAP, 0, false, InputBlockMode::Alternate, &frames);
+            assert_eq!(e.score.combo, 0, "press_before_second={press_before_second}");
+            assert_eq!(e.score.highest_combo, 2, "press_before_second={press_before_second}");
+            assert_eq!(e.blocked_presses, vec![(2950.0, Action::Left)], "press_before_second={press_before_second}");
+        }
+    }
+
+    #[test]
+    fn sg_input_singular() {
+        let frames = vec![
+            frame(500.0, 100.0, 100.0, true, false),
+            frame(501.0, 100.0, 100.0, false, false),
+            frame(1000.0, 200.0, 100.0, true, false),
+        ];
+        let e = run_map_with_input_block(FOUR_CIRCLES_MAP, 0, false, InputBlockMode::SingleTap, &frames);
+        // Engine::run simulates through the end of the map, so circles 3 and 4
+        // (1500, 2000) miss with no replay presses, dropping final combo to 0.
+        assert_eq!(e.score.highest_combo, 2);
+        assert_eq!(e.score.get_count(HitResult::Great), 2);
+        assert_eq!(e.score.get_count(HitResult::Miss), 2);
+        assert!(e.blocked_presses.is_empty());
+    }
+
+    #[test]
+    fn sg_input_alternating() {
+        let frames = vec![
+            frame(500.0, 100.0, 100.0, true, false),
+            frame(501.0, 100.0, 100.0, false, false),
+            frame(1000.0, 200.0, 100.0, false, true),
+            frame(1001.0, 200.0, 100.0, false, false),
+            frame(1500.0, 300.0, 100.0, true, false),
+            frame(1501.0, 300.0, 100.0, false, false),
+            frame(2000.0, 400.0, 100.0, false, true),
+            frame(2001.0, 400.0, 100.0, false, false),
+        ];
+        let e = run_map_with_input_block(TWO_CIRCLES_MAP, 0, false, InputBlockMode::SingleTap, &frames);
+        assert_eq!(e.score.combo, 0);
+        assert_eq!(e.score.highest_combo, 1);
+        assert!(e.blocked_presses.contains(&(1000.0, Action::Right)));
+        assert!(e.blocked_presses.contains(&(2000.0, Action::Right)));
+    }
+
+    #[test]
+    fn sg_input_alternating_at_intro() {
+        let frames = vec![
+            frame(500.0, 200.0, 200.0, true, false),
+            frame(501.0, 200.0, 200.0, false, false),
+            frame(1000.0, 100.0, 100.0, false, true),
+        ];
+        let e = run_map_with_input_block(INTRO_CIRCLE_MAP, 0, false, InputBlockMode::SingleTap, &frames);
+        assert_eq!(e.score.combo, 1);
+        assert!(e.blocked_presses.is_empty());
+    }
+
+    #[test]
+    fn sg_input_alternating_with_break() {
+        let frames = vec![
+            frame(500.0, 100.0, 100.0, true, false),
+            frame(501.0, 100.0, 100.0, false, false),
+            frame(2250.0, 300.0, 100.0, false, true),
+            frame(2251.0, 300.0, 100.0, false, false),
+            frame(2500.0, 500.0, 100.0, true, false),
+            frame(2501.0, 500.0, 100.0, false, false),
+            frame(3000.0, 500.0, 100.0, false, true),
+            frame(3001.0, 500.0, 100.0, false, false),
+        ];
+        let e = run_map_with_input_block(BREAK_CIRCLES_MAP, 0, false, InputBlockMode::SingleTap, &frames);
+        assert_eq!(e.score.combo, 0);
+        assert_eq!(e.score.highest_combo, 2);
+        assert_eq!(e.blocked_presses, vec![(3000.0, Action::Right)]);
+    }
+
+    #[test]
+    fn al_slider_empty_hit_windows_and_blocked_key_still_tracks() {
+        // OD 5 => circle meh window is ~149.5ms, so t=900 would be inside gameplay
+        // for a circle at 1000, but sliders use HitWindows.Empty (0ms), keeping
+        // t=900 inside the intro non-gameplay period (-inf, 999].
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:5
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|240:100,1,140
+";
+        let frames = vec![
+            frame(900.0, 100.0, 100.0, true, false),
+            frame(901.0, 100.0, 100.0, false, false),
+            frame(1000.0, 100.0, 100.0, true, false),
+            frame(1050.0, 114.0, 100.0, false, false),
+            frame(1060.0, 117.0, 100.0, true, false),
+            frame(1500.0, 240.0, 100.0, true, false),
+            frame(1501.0, 240.0, 100.0, false, false),
+        ];
+        let e = run_map_with_input_block(osu, 0, false, InputBlockMode::Alternate, &frames);
+        // Press at 900 was in intro (untracked); head press at 1000 succeeded;
+        // re-press at 1060 was blocked, yet self.pressed kept Action::Left held
+        // so the slider stayed tracked and hit its tail.
+        assert_eq!(e.blocked_presses, vec![(1060.0, Action::Left)]);
+        assert_eq!(e.score.get_count(HitResult::SliderTailHit), 1);
+    }
+
+    #[test]
+    fn al_sg_ignored_in_classic_and_relax() {
+        let frames = vec![
+            frame(500.0, 100.0, 100.0, true, false),
+            frame(501.0, 100.0, 100.0, false, false),
+            frame(1000.0, 200.0, 100.0, true, false),
+        ];
+        let classic_e = run_map_with_input_block(TWO_CIRCLES_MAP, 0, true, InputBlockMode::Alternate, &frames);
+        assert_eq!(classic_e.score.combo, 2);
+        assert!(classic_e.blocked_presses.is_empty());
+
+        let relax_e = run_map_with_input_block(TWO_CIRCLES_MAP, crate::mods::legacy_bits::RELAX, false, InputBlockMode::Alternate, &frames);
+        assert!(relax_e.blocked_presses.is_empty());
     }
 }
