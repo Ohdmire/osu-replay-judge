@@ -1,6 +1,6 @@
 [package]
 name = "osu_replay_judge"
-version = "0.3.20"
+version = "0.3.21"
 edition = "2024"
 license = "MIT"
 description = "osu!standard replay judge: a Rust reimplementation of osu!lazer judgement, per-event exact (score/combo/accuracy/unstable rate)"
@@ -12,4 +12,4 @@ categories = ["game-development"]
 [dependencies]
 # Shared .osu/.osr parsing + processing pipeline (sibling checkout; when
 # publishing, osu-parse must be published first).
-osu-parse = "0.3.6"
+osu-parse = "0.3.8"
