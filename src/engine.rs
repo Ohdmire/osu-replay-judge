@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 pub const MISS_WINDOW: f64 = 400.0;
 const SIXTY_FRAME_TIME: f64 = 1000.0 / 60.0;
 const ALLOWED_IMPORTANT_TIME_SPAN: f64 = SIXTY_FRAME_TIME * 1.2;
+const SLIDER_SUBSTEP_MS: f64 = 1.0;
 const FOLLOW_AREA: f32 = 2.4;
 const OBJECT_RADIUS_CENTER: (f32, f32) = (256.0, 192.0);
 const RELAX_LENIENCY: f64 = 12.0;
@@ -149,7 +150,7 @@ struct SliderRuntime {
     /// recorded while `!DrawableSlider.Judged` (drives `FollowCircle` press/release).
     tracking_events: Vec<(f64, bool)>,
     time_to_accept_any_key_after: Option<f64>,
-    last_pressed_actions: Vec<Action>,
+    last_pressed_mask: u8,
     head_hit_action: Option<Action>,
     /// `DrawableSliderHead.LifetimeEnd` after judgement (`Expire()`).
     head_lifetime_end: Option<f64>,
@@ -364,7 +365,10 @@ pub struct Engine {
     autopilot_frames: Vec<ReplayFrame>,
     autopilot_frame: isize,
 
-    update_order: Vec<usize>,
+    spawn_order: Vec<usize>,
+    next_spawn: usize,
+    active_objects: Vec<usize>,
+    active_sliders: Vec<usize>,
     input_order: Vec<usize>,
 
     pub timeline: Vec<TimelineEntry>,
@@ -396,6 +400,26 @@ fn path_position_at(obj: &ProcObject, progress: f64) -> Vec2 {
         }
         _ => Vec2::ZERO,
     }
+}
+
+#[inline]
+fn action_bit(action: Action) -> u8 {
+    match action {
+        Action::Left => 1,
+        Action::Right => 2,
+    }
+}
+
+/// Returns true when replay frame `idx` changes gameplay key state (`left`,
+/// `right`) relative to the previous frame (`smoke` changes are excluded).
+#[inline]
+fn is_key_change_frame(frames: &[ReplayFrame], idx: usize) -> bool {
+    let prev = if idx == 0 {
+        (false, false)
+    } else {
+        (frames[idx - 1].left, frames[idx - 1].right)
+    };
+    (frames[idx].left, frames[idx].right) != prev
 }
 
 /// Interpolated cursor position at time `t` (`FramedReplayInputHandler`
@@ -478,15 +502,11 @@ impl Engine {
             });
         }
 
-        let mut update_order: Vec<usize> = (0..beatmap.objects.len()).collect();
-        update_order.sort_by(|&a, &b| {
-            beatmap.objects[b]
-                .start_time
-                .partial_cmp(&beatmap.objects[a].start_time)
-                .unwrap()
-                // HitObjectContainer ties: CompareReverseChildID (later-added
-                // draws first in the sorted list, and updates follow it).
-                .then(b.cmp(&a))
+        let mut spawn_order: Vec<usize> = (0..beatmap.objects.len()).collect();
+        spawn_order.sort_by(|&a, &b| {
+            let sa = beatmap.objects[a].start_time - beatmap.objects[a].time_preempt;
+            let sb = beatmap.objects[b].start_time - beatmap.objects[b].time_preempt;
+            sa.total_cmp(&sb).then(a.cmp(&b))
         });
 
         let mut input_order: Vec<usize> = (0..beatmap.objects.len()).collect();
@@ -578,7 +598,10 @@ impl Engine {
             relax_state: RelaxRuntime::default(),
             autopilot_frames,
             autopilot_frame: -1,
-            update_order,
+            spawn_order,
+            next_spawn: 0,
+            active_objects: Vec::new(),
+            active_sliders: Vec::new(),
             input_order,
             timeline: Vec::new(),
             shakes: Vec::new(),
@@ -894,6 +917,9 @@ impl Engine {
         let mut reference = grid_start;
         let mut manual = grid_start;
         self.prev_tick_time = Some(grid_start);
+        self.next_spawn = 0;
+        self.active_objects.clear();
+        self.active_sliders.clear();
         let mut next_frame = 0usize;
         let mut ticks: u64 = 0;
 
@@ -945,39 +971,46 @@ impl Engine {
                 }
             } else {
                 // Stability iterations until the manual clock reaches the reference.
+                // Keep outer visual snapshots on the 60Hz lattice while subdividing
+                // active slider windows down to 1ms (`SLIDER_SUBSTEP_MS`) so continuous
+                // tracking and -36ms tail checks do not miss short held intervals.
                 loop {
                     let diff = reference - manual;
-                    let proposed = if diff.abs() > ALLOWED_IMPORTANT_TIME_SPAN {
+                    let stable_target = if diff.abs() > ALLOWED_IMPORTANT_TIME_SPAN {
                         manual + SIXTY_FRAME_TIME
                     } else {
                         reference
                     };
+                    let proposed = if self.has_active_slider(stable_target)
+                        && (stable_target - manual) > SLIDER_SUBSTEP_MS + 1e-9
+                    {
+                        manual + SLIDER_SUBSTEP_MS
+                    } else {
+                        stable_target
+                    };
 
                     let (update_time, consumed_range) = if next_frame < frames.len() && frames[next_frame].time <= proposed {
                         let start = next_frame;
-                        let t = frames[next_frame].time;
-                        // Batch consecutive zero-delta (dt == 0) replay frames sharing the
-                        // exact same timestamp into a single simulation tick.
-                        //
-                        // Why this matters (fixes osu!lazer same-frame key-swap desync):
-                        // - In live osu!lazer gameplay, `OsuInputManager` dispatches all
-                        //   queued input events for the frame (e.g. rapid-trigger release
-                        //   of Left + press of Right: `(t, k=0)` then `(t, k=2)`) BEFORE
-                        //   `SliderInputManager.Update()` runs, so `Tracking` stays true
-                        //   and the follow circle stays expanded at 2.4x radius.
-                        // - `ReplayRecorder` writes each `OnReleased`/`OnPressed` as a
-                        //   separate `.osr` frame with `dt = 0`, while lazer's own
-                        //   `FramedReplayInputHandler` consumes only one frame per
-                        //   stability iteration — inserting a spurious mid-swap `Update()`
-                        //   with `PressedActions = []` that drops tracking and shrinks the
-                        //   follow circle back to 1.0x radius (e.g. score 8174143057).
-                        // - Batching only exact `dt == 0` frames applies every cursor move
-                        //   and button transition in order before running one object update
-                        //   pass at `t`, matching live gameplay (and `danser-go`'s
-                        //   `processLazer`) while preserving `FrameStabilityContainer`
-                        //   semantics for all distinct timestamps.
-                        while next_frame < frames.len() && frames[next_frame].time == t {
-                            next_frame += 1;
+                        let t = frames[start].time;
+                        next_frame += 1;
+                        // Batch only consecutive zero-delta (dt == 0) gameplay key-change
+                        // frames (comparing Left/Right, excluding Smoke):
+                        // - In osu!lazer, input events (`OnPressed`/`OnReleased`) always run
+                        //   before `Update()`. Two consecutive key-change frames at the same
+                        //   integer ms represent one input-phase key swap (e.g. score
+                        //   8174143057's `k=1 -> 0 -> 2`), so batching keeps tracking alive.
+                        // - A key-unchanged frame comes from `Update()` (judgement/periodic/
+                        //   move recording), so a following `dt == 0` frame (e.g. score
+                        //   8189502061's `#943` `S -> C` release or `#160` `S -> S` delayed
+                        //   tail after head miss) belongs to a separate game frame and must
+                        //   run its own `tick_objects` pass.
+                        if is_key_change_frame(frames, start) {
+                            while next_frame < frames.len()
+                                && frames[next_frame].time == t
+                                && is_key_change_frame(frames, next_frame)
+                            {
+                                next_frame += 1;
+                            }
                         }
                         (t, Some(start..next_frame))
                     } else {
@@ -993,8 +1026,10 @@ impl Engine {
                     self.tick_at(frames, next_frame, update_time, consumed_range);
                     manual = update_time;
 
-                    // timeBehind == 0 -> stop catch-up for this game frame.
-                    if update_time == reference {
+                    // timeBehind == 0 and no remaining frame at or before reference -> stop catch-up.
+                    if update_time == reference
+                        && !(next_frame < frames.len() && frames[next_frame].time <= reference)
+                    {
                         break;
                     }
                 }
@@ -1158,18 +1193,56 @@ impl Engine {
             self.update_relax(t);
         }
 
-        let order = self.update_order.clone();
-        for obj_idx in order {
-            if t < self.objects[obj_idx].start_time - self.objects[obj_idx].time_preempt {
-                continue;
+        // Spawn newly alive objects into `active_objects` keeping `update_order`
+        // (start_time DESC, index DESC).
+        while self.next_spawn < self.spawn_order.len() {
+            let idx = self.spawn_order[self.next_spawn];
+            let obj = &self.objects[idx];
+            if obj.start_time - obj.time_preempt > t {
+                break;
             }
+            self.next_spawn += 1;
+            let pos = self.active_objects.partition_point(|&other| {
+                self.objects[other]
+                    .start_time
+                    .total_cmp(&self.objects[idx].start_time)
+                    .then(other.cmp(&idx))
+                    == std::cmp::Ordering::Greater
+            });
+            self.active_objects.insert(pos, idx);
+            if self.objects[idx].is_slider() {
+                self.active_sliders.push(idx);
+            }
+        }
 
+        for k in 0..self.active_objects.len() {
+            let obj_idx = self.active_objects[k];
             match &self.objects[obj_idx].kind {
                 ProcKind::Circle => self.circle_update(obj_idx, t),
                 ProcKind::Slider { .. } => self.slider_update(obj_idx, t),
                 ProcKind::Spinner { .. } => self.spinner_update(obj_idx, t),
             }
         }
+
+        let mut write = 0;
+        for read in 0..self.active_objects.len() {
+            let idx = self.active_objects[read];
+            if !self.is_object_done(idx, t) {
+                self.active_objects[write] = idx;
+                write += 1;
+            }
+        }
+        self.active_objects.truncate(write);
+
+        let mut write = 0;
+        for read in 0..self.active_sliders.len() {
+            let idx = self.active_sliders[read];
+            if !self.slider_all_judged(idx) {
+                self.active_sliders[write] = idx;
+                write += 1;
+            }
+        }
+        self.active_sliders.truncate(write);
 
         self.prev_tick_time = Some(t);
     }
@@ -2057,8 +2130,9 @@ impl Engine {
         // SliderInputManager.Update -> updateTracking
         self.update_tracking(obj_idx, t);
         // Nested updates in drawable container order (ticks, repeats, tail, head).
-        let container_order = self.runtime[obj_idx].container_order.clone();
-        for nested_idx in container_order {
+        let container_len = self.runtime[obj_idx].container_order.len();
+        for k in 0..container_len {
+            let nested_idx = self.runtime[obj_idx].container_order[k];
             self.try_judge_nested(obj_idx, nested_idx, t);
         }
 
@@ -2587,21 +2661,21 @@ impl Engine {
         if let Some(head_action) = head_hit_action {
             if self.runtime[obj_idx].slider.time_to_accept_any_key_after.is_none() {
                 let other = if head_action == Action::Right { Action::Left } else { Action::Right };
-                if !self.runtime[obj_idx].slider.last_pressed_actions.contains(&other) {
+                if self.runtime[obj_idx].slider.last_pressed_mask & action_bit(other) == 0 {
                     self.runtime[obj_idx].slider.time_to_accept_any_key_after = Some(t);
                 }
             }
         }
 
         let mut valid_tracking_action = false;
-        let mut new_last = Vec::new();
+        let mut new_last_mask = 0u8;
         for &action in &self.pressed {
             if self.is_valid_tracking_action(obj_idx, t, action, head_hit_action) {
                 valid_tracking_action = true;
             }
-            new_last.push(action);
+            new_last_mask |= action_bit(action);
         }
-        self.runtime[obj_idx].slider.last_pressed_actions = new_last;
+        self.runtime[obj_idx].slider.last_pressed_mask = new_last_mask;
 
         let all_judged = self.slider_all_judged(obj_idx);
         let end_time = self.objects[obj_idx].end_time;
@@ -2783,6 +2857,49 @@ impl Engine {
 
     fn slider_all_judged(&self, obj_idx: usize) -> bool {
         self.runtime[obj_idx].judged && self.runtime[obj_idx].nested_judged.iter().all(|&j| j)
+    }
+
+    fn slider_head_judged(&self, obj_idx: usize) -> bool {
+        head_index_of(&self.objects[obj_idx])
+            .is_some_and(|hi| self.runtime[obj_idx].nested_judged[hi])
+    }
+
+    fn is_object_done(&self, obj_idx: usize, t: f64) -> bool {
+        match &self.objects[obj_idx].kind {
+            ProcKind::Circle => self.runtime[obj_idx].judged,
+            ProcKind::Slider { .. } => {
+                self.slider_all_judged(obj_idx)
+                    && t > self.objects[obj_idx].end_time
+                    && !self.runtime[obj_idx].slider.tracking
+                    && (!self.classic_note_lock || self.runtime[obj_idx].slider.head_expired)
+            }
+            ProcKind::Spinner { .. } => {
+                // Keep spinners active through `end_time + MISS_WINDOW` so visual
+                // snapshots receive exact damped `display_rotation`.
+                self.runtime[obj_idx].judged && t > self.objects[obj_idx].end_time + MISS_WINDOW
+            }
+        }
+    }
+
+    fn has_active_slider(&self, window_end: f64) -> bool {
+        if self.active_sliders.iter().any(|&idx| {
+            !self.slider_all_judged(idx)
+                && (self.objects[idx].start_time <= window_end || self.slider_head_judged(idx))
+        }) {
+            return true;
+        }
+        if self.next_spawn < self.spawn_order.len() {
+            for &idx in &self.spawn_order[self.next_spawn..] {
+                let obj = &self.objects[idx];
+                if obj.start_time - obj.time_preempt > window_end {
+                    break;
+                }
+                if obj.is_slider() && obj.start_time <= window_end {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn top_level_all_judged(&self, obj_idx: usize) -> bool {
@@ -4846,5 +4963,121 @@ ApproachRate:9
         assert_eq!(with_tc.score.total_score(), expected_total);
         assert!(with_tc.score.total_score() > base.score.total_score());
         assert!(with_tc.score.classic_display_score() > base.score.classic_display_score());
+    }
+
+    #[test]
+    fn lazer_zero_delta_hold_then_release_preserves_slider_tail() {
+        // Reproduces score 8189502061 object #943: an unchanged held frame (`S`)
+        // inside the -36ms tail window followed by a dt == 0 key-release frame (`C`)
+        // must tick before releasing so the slider tail still hits.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:4
+CircleSize:3
+OverallDifficulty:9.5
+ApproachRate:9.7
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|135:100,1,35
+";
+        // velocity = 0.28 px/ms, duration = 125ms, end = 1125ms, tail window starts at 1089ms.
+        // Using exact 1089ms ensures 1kHz substepping before 1089ms cannot mask a broken dt == 0 split.
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 990.0, position: (100.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1080.0, position: (135.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1089.0, position: (135.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1089.0, position: (135.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1130.0, position: (135.0, 100.0), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 0, false, &frames);
+        assert_eq!(e.score.get_count(HitResult::Great), 1);
+        assert_eq!(e.score.get_count(HitResult::SliderTailHit), 1);
+        assert_eq!(e.score.highest_combo, 2);
+    }
+
+    #[test]
+    fn lazer_zero_delta_repeated_hold_allows_delayed_tail_after_head_miss() {
+        // Reproduces score 8189502061 object #160: short slider whose head times
+        // out after end_time, with two dt == 0 unchanged held frames (`S -> S`)
+        // at the head-miss millisecond before releasing 0.5ms later.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:4
+CircleSize:3
+OverallDifficulty:9.5
+ApproachRate:9.7
+SliderMultiplier:1.8
+SliderTickRate:1
+[TimingPoints]
+0,352.94117647058823,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|145:100,1,45
+";
+        // CS 3 -> 1.0r = 40.96px, 2.4r = 98.304px.
+        // Cursor at (145, 100) misses head hover (45 > 40.96) while staying inside follow area.
+        // OD 9.5 -> meh = 104.5ms; duration = 88.2353ms, end = 1088.2353ms, head misses at 1105ms.
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (145.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 998.0, position: (145.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1105.0, position: (145.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1105.0, position: (145.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1105.5, position: (145.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1150.0, position: (145.0, 100.0), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 0, false, &frames);
+        assert_eq!(e.score.get_count(HitResult::Miss), 1);
+        assert_eq!(e.score.get_count(HitResult::SliderTailHit), 1);
+        assert_eq!(e.score.get_count(HitResult::IgnoreHit), 1);
+        assert_eq!(e.score.highest_combo, 1);
+    }
+
+    #[test]
+    fn lazer_slider_1khz_substep_hits_short_tail_window_between_60hz_grid() {
+        // Reproduces score 8189502061 objects #10/#499/#831: fractional tail window
+        // opens at 1071.2353ms between 60Hz ticks (1066.67ms and 1083.33ms), with
+        // the key held at 1071ms and released at 1077ms. 1kHz substepping catches
+        // the tail while outer visual snapshots stay on the exact 60Hz lattice.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:4
+CircleSize:3
+OverallDifficulty:9.5
+ApproachRate:9.7
+SliderMultiplier:1.8
+SliderTickRate:1
+[TimingPoints]
+0,352.94117647058823,4,1,0,100,1,0
+[HitObjects]
+100,100,1019,2,0,L|145:100,1,45
+";
+        let frames = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1010.0, position: (100.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1071.0, position: (125.0, 100.0), left: false, right: true, smoke: false },
+            ReplayFrame { time: 1077.0, position: (125.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1120.0, position: (125.0, 100.0), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 0, false, &frames);
+        assert_eq!(e.score.get_count(HitResult::Great), 1);
+        assert_eq!(e.score.get_count(HitResult::SliderTailHit), 1);
+        assert_eq!(e.score.highest_combo, 2);
+        assert!(!e.snapshots.is_empty());
+        for s in &e.snapshots {
+            let rem = (s.time / SIXTY_FRAME_TIME).fract().abs();
+            assert!(rem < 1e-6 || (1.0 - rem) < 1e-6, "off-grid 60Hz snapshot time {}", s.time);
+        }
     }
 }
