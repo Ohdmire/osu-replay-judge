@@ -134,6 +134,7 @@ fn main() {
     let mut engine = Engine::new(processed, &mods);
     engine.set_input_block_mode(input_block);
     engine.set_base_difficulty(map.difficulty.hp, map.difficulty.od, map.difficulty.cs);
+    engine.set_base_ar(map.difficulty.ar);
     engine.set_legacy_replay_info(header_version, header_timestamp);
     engine.run(&frames);
 

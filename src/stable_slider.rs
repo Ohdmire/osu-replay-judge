@@ -443,57 +443,38 @@ pub(crate) fn compute_stable_slider_timing(
         let mut distance_to_end = length64;
         let mut skip_tick = !(scoring_dist > 0.0);
         let reverse = span % 2 == 1;
+        let mut step = |p1: Vec2, p2: Vec2, cl: f64| {
+            let clf = cl as f32 as f64;
+            let progress = clf / velocity;
+            score_path.push(StablePathLine {
+                time1: cur_time as i64,
+                time2: (cur_time + progress) as i64,
+                p1,
+                p2,
+            });
+            cur_time += progress;
+            end_time = cur_time.floor();
+            scoring_distance += clf;
+            while scoring_distance >= scoring_dist && !skip_tick {
+                scoring_length_total += scoring_dist;
+                scoring_distance -= scoring_dist;
+                distance_to_end -= scoring_dist;
+                skip_tick = distance_to_end <= min_distance_from_end;
+                if skip_tick {
+                    break;
+                }
+                let tick_time =
+                    start_time + ((scoring_length_total as f32 as f64) / velocity).floor();
+                tick_times.push(tick_time);
+            }
+        };
         if reverse {
             for (&(p1, p2), &cl) in lines.iter().zip(custom_lengths.iter()).rev() {
-                let clf = cl as f32 as f64;
-                let progress = clf / velocity;
-                score_path.push(StablePathLine {
-                    time1: cur_time as i64,
-                    time2: (cur_time + progress) as i64,
-                    p1: p2,
-                    p2: p1,
-                });
-                cur_time += progress;
-                end_time = cur_time.floor();
-                scoring_distance += clf;
-                while scoring_distance >= scoring_dist && !skip_tick {
-                    scoring_length_total += scoring_dist;
-                    scoring_distance -= scoring_dist;
-                    distance_to_end -= scoring_dist;
-                    skip_tick = distance_to_end <= min_distance_from_end;
-                    if skip_tick {
-                        break;
-                    }
-                    let tick_time =
-                        start_time + ((scoring_length_total as f32 as f64) / velocity).floor();
-                    tick_times.push(tick_time);
-                }
+                step(p2, p1, cl);
             }
         } else {
             for (&(p1, p2), &cl) in lines.iter().zip(custom_lengths.iter()) {
-                let clf = cl as f32 as f64;
-                let progress = clf / velocity;
-                score_path.push(StablePathLine {
-                    time1: cur_time as i64,
-                    time2: (cur_time + progress) as i64,
-                    p1,
-                    p2,
-                });
-                cur_time += progress;
-                end_time = cur_time.floor();
-                scoring_distance += clf;
-                while scoring_distance >= scoring_dist && !skip_tick {
-                    scoring_length_total += scoring_dist;
-                    scoring_distance -= scoring_dist;
-                    distance_to_end -= scoring_dist;
-                    skip_tick = distance_to_end <= min_distance_from_end;
-                    if skip_tick {
-                        break;
-                    }
-                    let tick_time =
-                        start_time + ((scoring_length_total as f32 as f64) / velocity).floor();
-                    tick_times.push(tick_time);
-                }
+                step(p1, p2, cl);
             }
         }
         scoring_length_total += scoring_distance;
@@ -520,8 +501,8 @@ pub(crate) fn compute_stable_slider_timing(
     }
 }
 
-/// Exact `#gb.#2m::#thb` (inclusive `0..=num`) and `#gb.#2m::#uhb` (v9 `0..num`)
-/// uniform De Casteljau bezier approximation used in 2015 osu!stable.
+/// Uniform De Casteljau bezier approximation used in 2015 legacy sliders
+/// (inclusive `0..=num`, or v9 `0..num` off-by-one).
 fn approximate_bezier_2015(control_points: &[Vec2], v9_off_by_one: bool) -> Vec<Vec2> {
     let count = control_points.len();
     if count == 0 {
@@ -546,7 +527,7 @@ fn approximate_bezier_2015(control_points: &[Vec2], v9_off_by_one: bool) -> Vec<
     out
 }
 
-/// Exact 2015 `#gb.#2m::#xhb` circular arc approximation using `f32` center/radius
+/// 2015 legacy circular arc approximation using `f32` center/radius
 /// and `6.283180236816406` angle wrap constant.
 fn approximate_circular_arc_2015(a: Vec2, b: Vec2, c: Vec2) -> Vec<(Vec2, Vec2)> {
     let d = 2.0f32 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
@@ -844,13 +825,14 @@ pub(crate) fn stable_score_path_position(
         return None;
     }
 
-    let idx = score_path.partition_point(|seg| (seg.time2 as f64) < time);
+    let t = time.trunc();
+    let idx = score_path.partition_point(|seg| (seg.time2 as f64) < t);
     let seg = &score_path[idx.min(score_path.len() - 1)];
 
     let mut pos = if seg.time2 <= seg.time1 {
         seg.p2
     } else {
-        let clamped = time.clamp(seg.time1 as f64, seg.time2 as f64);
+        let clamped = t.clamp(seg.time1 as f64, seg.time2 as f64);
         let frac = 1.0f32 - (seg.time2 as f64 - clamped) as f32 / (seg.time2 - seg.time1) as f32;
         Vec2::new(
             (seg.p2.x - seg.p1.x) * frac + seg.p1.x,
