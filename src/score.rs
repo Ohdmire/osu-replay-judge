@@ -220,6 +220,16 @@ pub struct ScoreProcessor {
     score_v1: i64,
     score_mult_v1: f64,
     mod_mult_v1: f64,
+
+    // Real osu!stable ScoreV2 state (`b20190513` / `danser-go` `scorev2.go`).
+    use_stable_score_v2: bool,
+    v2_combo_part: f64,
+    v2_combo_part_max: f64,
+    v2_bonus: f64,
+    v2_raw_score: i64,
+    v2_hits: i64,
+    v2_max_hits: i64,
+    score_v2_stable: i64,
 }
 
 /// osu!stable ScoreV1 mod multiplier (ported from `danser-go`
@@ -289,6 +299,14 @@ impl ScoreProcessor {
             score_v1: 0,
             score_mult_v1: 1.0,
             mod_mult_v1: 1.0,
+            use_stable_score_v2: false,
+            v2_combo_part: 0.0,
+            v2_combo_part_max: 0.0,
+            v2_bonus: 0.0,
+            v2_raw_score: 0,
+            v2_hits: 0,
+            v2_max_hits: 0,
+            score_v2_stable: 0,
         }
     }
 
@@ -296,13 +314,32 @@ impl ScoreProcessor {
     /// multiplier (`score_mult_v1`) and mod multiplier (`mod_mult_v1`).
     pub fn configure_score_v1(&mut self, score_mult_v1: f64, mod_mult_v1: f64) {
         self.use_score_v1 = true;
+        self.use_stable_score_v2 = false;
         self.score_mult_v1 = score_mult_v1;
         self.mod_mult_v1 = mod_mult_v1;
         self.score_v1 = 0;
     }
 
+    /// Enables real osu!stable ScoreV2 tracking (`b20190513` / `danser-go` `scorev2.go`).
+    pub fn configure_score_v2_stable(&mut self, combo_part_max: f64, max_hits: i64, mod_mult_v2: f64) {
+        self.use_score_v1 = false;
+        self.use_stable_score_v2 = true;
+        self.mod_mult_v1 = mod_mult_v2;
+        self.v2_combo_part_max = combo_part_max;
+        self.v2_max_hits = max_hits;
+        self.v2_combo_part = 0.0;
+        self.v2_bonus = 0.0;
+        self.v2_raw_score = 0;
+        self.v2_hits = 0;
+        self.score_v2_stable = 0;
+    }
+
     pub fn score_v1(&self) -> i64 {
         self.score_v1
+    }
+
+    pub fn score_v2_stable(&self) -> i64 {
+        self.score_v2_stable
     }
 
     fn bump(&mut self, result: HitResult, delta: i32) {
@@ -412,6 +449,50 @@ impl ScoreProcessor {
         }
         self.highest_combo = self.highest_combo.max(self.combo);
 
+        // `b20190513` ScoreV2 (`#=zw6SFAWaf2iqGQk49EQ52vFOEo8zYn8z7kn$zQNaH3az__O1g0Q==` /
+        // `danser-go` `scorev2.go`): update AFTER combo update.
+        if self.use_stable_score_v2 {
+            let score_val: i64 = match result {
+                HitResult::LargeTickHit => if is_slider_tick { 10 } else { 30 },
+                HitResult::SmallTickHit | HitResult::SliderTailHit => 30,
+                HitResult::Meh => 50,
+                HitResult::Ok => 100,
+                HitResult::Great | HitResult::Perfect => 300,
+                HitResult::SmallBonus => 100,
+                HitResult::LargeBonus => 500,
+                _ => 0,
+            };
+
+            if is_bonus(result) {
+                self.v2_bonus += score_val as f64;
+            } else {
+                self.v2_combo_part += score_val as f64 * (1.0 + self.combo as f64 / 10.0);
+            }
+
+            if matches!(result, HitResult::Great | HitResult::Ok | HitResult::Meh | HitResult::Miss) {
+                self.v2_raw_score += score_val;
+                self.v2_hits += 1;
+            }
+
+            if self.v2_max_hits > 0 {
+                let combo_part = if self.v2_combo_part_max > 0.0 {
+                    (self.v2_combo_part / self.v2_combo_part_max) * 700_000.0
+                } else {
+                    0.0
+                };
+                let acc_f32: f32 = if self.v2_hits > 0 {
+                    self.v2_raw_score as f32 / (self.v2_hits * 300) as f32
+                } else {
+                    1.0
+                };
+                let acc_part = (acc_f32 as f64).powi(10)
+                    * (self.v2_hits as f64 / self.v2_max_hits as f64)
+                    * 300_000.0;
+                self.score_v2_stable =
+                    round_to_even((combo_part + acc_part + self.v2_bonus) * self.mod_mult_v1) as i64;
+            }
+        }
+
         if affects_accuracy(judgement.max_result) {
             self.current_maximum_base_score += base_score(judgement.max_result);
             self.current_accuracy_judgement_count += 1;
@@ -516,6 +597,11 @@ impl ScoreProcessor {
         self.statistics.clear();
         self.hit_events.clear();
         self.score_v1 = 0;
+        self.v2_combo_part = 0.0;
+        self.v2_bonus = 0.0;
+        self.v2_raw_score = 0;
+        self.v2_hits = 0;
+        self.score_v2_stable = 0;
     }
 
     pub fn get_count(&self, result: HitResult) -> i32 {
@@ -532,9 +618,12 @@ impl ScoreProcessor {
             .sum()
     }
 
-    /// Returns real osu!stable ScoreV1 when configured (legacy replays), or
+    /// Returns real osu!stable ScoreV2/ScoreV1 when configured (legacy replays), or
     /// `ScoreInfoExtensions.GetDisplayScore` classic conversion for lazer.
     pub fn classic_display_score(&self) -> i64 {
+        if self.use_stable_score_v2 {
+            return self.score_v2_stable;
+        }
         if self.use_score_v1 {
             return self.score_v1;
         }
@@ -703,5 +792,94 @@ mod tests {
             (1.0 * 1.0 * 32.57 + 100_000.0) * 1_094_090.0 / 1_000_000.0,
         ) as i64;
         assert_eq!(sp.classic_display_score(), expected_classic);
+    }
+
+    #[test]
+    fn score_v2_stable_combo_acc_bonus_and_mod_multipliers() {
+        use crate::mods::legacy_bits;
+        use crate::mods::Mods;
+
+        // Beatmap: 1 circle + 1 slider (head+tail, 1 inner tick) + 1 spinner.
+        let mut combo = 0i64;
+        let mut combo_part_max = 0.0f64;
+        // Circle
+        combo += 1;
+        combo_part_max += 300.0 * (1.0 + combo as f64 / 10.0);
+        // Slider: head + tail (30 each), 1 inner tick (10), body (300, hold)
+        for _ in 0..2 {
+            combo += 1;
+            combo_part_max += 30.0 * (1.0 + combo as f64 / 10.0);
+        }
+        combo += 1;
+        combo_part_max += 10.0 * (1.0 + combo as f64 / 10.0);
+        combo_part_max += 300.0 * (1.0 + combo as f64 / 10.0);
+        // Spinner
+        combo += 1;
+        combo_part_max += 300.0 * (1.0 + combo as f64 / 10.0);
+        let max_hits = 3i64;
+
+        // Exact match with `b20190513` `RulesetOsu.CalculateDrainRate` / `danser-go` `scorev2.go`:
+        // `combo_part_max` emits head+repeats+tail (30) before inner ticks (10).
+        let run_ss = |bits: u32, with_bonus: bool, real_order: bool| {
+            let mods = Mods::from_legacy(bits | legacy_bits::SCOREV2, true).unwrap();
+            let mult = mod_multiplier_v1(&mods);
+            let mut sp = ScoreProcessor::new(1.0);
+            sp.configure_score_v2_stable(combo_part_max, max_hits, mult);
+            let j_g = Judgement { max_result: HitResult::Great };
+            let j_lt = Judgement { max_result: HitResult::LargeTickHit };
+            let j_st = Judgement { max_result: HitResult::SmallTickHit };
+            let j_sb = Judgement { max_result: HitResult::SmallBonus };
+            let j_lb = Judgement { max_result: HitResult::LargeBonus };
+            sp.apply_result_detailed(j_g, HitResult::Great, 0.0, 0.0, true, 1.0, Some(true), false);
+            sp.apply_result_detailed(j_lt, HitResult::LargeTickHit, 100.0, 0.0, true, 1.0, Some(true), false);
+            if real_order {
+                sp.apply_result_detailed(j_lt, HitResult::LargeTickHit, 200.0, 0.0, false, 1.0, Some(true), true);
+                sp.apply_result_detailed(j_st, HitResult::SmallTickHit, 300.0, 0.0, false, 1.0, Some(true), false);
+            } else {
+                sp.apply_result_detailed(j_st, HitResult::SmallTickHit, 300.0, 0.0, false, 1.0, Some(true), false);
+                sp.apply_result_detailed(j_lt, HitResult::LargeTickHit, 200.0, 0.0, false, 1.0, Some(true), true);
+            }
+            sp.apply_result_detailed(j_g, HitResult::Great, 300.0, 0.0, false, 1.0, Some(false), false);
+            if with_bonus {
+                sp.apply_result_detailed(j_sb, HitResult::SmallBonus, 400.0, 0.0, false, 1.0, Some(false), false);
+                sp.apply_result_detailed(j_lb, HitResult::LargeBonus, 500.0, 0.0, false, 1.0, Some(false), false);
+            }
+            sp.apply_result_detailed(j_g, HitResult::Great, 600.0, 0.0, false, 1.0, Some(true), false);
+            sp
+        };
+
+        assert_eq!(run_ss(0, false, false).classic_display_score(), 1_000_000);
+        assert_eq!(run_ss(legacy_bits::DOUBLETIME, false, false).classic_display_score(), 1_200_000);
+        assert_eq!(run_ss(legacy_bits::HARDROCK, false, false).classic_display_score(), 1_100_000);
+        assert_eq!(run_ss(legacy_bits::NOFAIL, false, false).classic_display_score(), 1_000_000);
+        assert_eq!(run_ss(legacy_bits::EASY, false, false).classic_display_score(), 500_000);
+
+        // Real play order (`head -> tick -> tail`) reproduces osu!stable's slight SS overshoot
+        // caused by `CalculateDrainRate` applying all 30pt repeats before 10pt inner ticks.
+        assert_eq!(run_ss(0, false, true).score_v2_stable(), 1_001_086);
+
+        // Spinner bonus: SmallBonus = +100, LargeBonus = +500 (not +1100), scaled by mod mult.
+        assert_eq!(run_ss(0, true, false).score_v2_stable(), 1_000_600);
+        assert_eq!(run_ss(legacy_bits::DOUBLETIME, true, false).score_v2_stable(), 1_200_720);
+
+        // Non-SS check: 1 Ok (100) + 1 Great (300) + 1 Great (300) with f32 acc^10.
+        let mut sp = ScoreProcessor::new(1.0);
+        sp.configure_score_v2_stable(combo_part_max, max_hits, 1.0);
+        let j_g = Judgement { max_result: HitResult::Great };
+        let j_lt = Judgement { max_result: HitResult::LargeTickHit };
+        let j_st = Judgement { max_result: HitResult::SmallTickHit };
+        sp.apply_result_detailed(j_g, HitResult::Ok, 0.0, 0.0, true, 1.0, Some(true), false);
+        sp.apply_result_detailed(j_lt, HitResult::LargeTickHit, 100.0, 0.0, true, 1.0, Some(true), false);
+        sp.apply_result_detailed(j_st, HitResult::SmallTickHit, 300.0, 0.0, false, 1.0, Some(true), false);
+        sp.apply_result_detailed(j_lt, HitResult::LargeTickHit, 200.0, 0.0, false, 1.0, Some(true), true);
+        sp.apply_result_detailed(j_g, HitResult::Great, 300.0, 0.0, false, 1.0, Some(false), false);
+        sp.apply_result_detailed(j_g, HitResult::Great, 600.0, 0.0, false, 1.0, Some(true), false);
+        let expected_combo_part = combo_part_max - 200.0 * 1.1;
+        let acc_f32 = 700.0f32 / 900.0f32;
+        let expected = round_to_even(
+            (expected_combo_part / combo_part_max) * 700_000.0
+                + (acc_f32 as f64).powi(10) * 300_000.0,
+        ) as i64;
+        assert_eq!(sp.score_v2_stable(), expected);
     }
 }

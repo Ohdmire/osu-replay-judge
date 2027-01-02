@@ -217,6 +217,9 @@ struct SliderRuntime {
     stable_score_path: Vec<crate::stable_slider::StablePathLine>,
     /// 2015 osu!stable exact slider tick timestamps (truncated ms).
     stable_tick_times: Vec<f64>,
+    /// Base timing judgement (`Great`/`Ok`/`Meh`) of the slider head click,
+    /// used to cap slider body accuracy under osu!stable `ScoreV2`.
+    stable_head_base_result: Option<HitResult>,
 }
 
 #[derive(Default)]
@@ -382,6 +385,7 @@ pub struct Engine {
     easy: bool,
     sudden_death: bool,
     perfect: bool,
+    score_v2: bool,
     beatmap_version: i32,
     legacy_replay_version: i32,
     legacy_replay_timestamp: u64,
@@ -708,6 +712,7 @@ impl Engine {
             easy: mods.easy,
             sudden_death: mods.sudden_death,
             perfect: mods.perfect,
+            score_v2: mods.score_v2,
             beatmap_version: beatmap.version,
             legacy_replay_version: 0,
             legacy_replay_timestamp: 0,
@@ -1172,13 +1177,48 @@ impl Engine {
     // Main loop
     // ------------------------------------------------------------------
 
+    fn compute_stable_score_v2_maxima(&self) -> (f64, i64) {
+        let mut combo: i64 = 0;
+        let mut combo_part_max: f64 = 0.0;
+        let mut max_hits: i64 = 0;
+        for obj in &self.objects {
+            match &obj.kind {
+                ProcKind::Circle | ProcKind::Spinner { .. } => {
+                    combo += 1;
+                    combo_part_max += 300.0 * (1.0 + combo as f64 / 10.0);
+                    max_hits += 1;
+                }
+                ProcKind::Slider { span_count, nested, .. } => {
+                    let tick_count = nested.iter().filter(|n| n.kind == NestedKind::Tick).count();
+                    for _ in 0..(span_count + 1) {
+                        combo += 1;
+                        combo_part_max += 30.0 * (1.0 + combo as f64 / 10.0);
+                    }
+                    for _ in 0..tick_count {
+                        combo += 1;
+                        combo_part_max += 10.0 * (1.0 + combo as f64 / 10.0);
+                    }
+                    combo_part_max += 300.0 * (1.0 + combo as f64 / 10.0);
+                    max_hits += 1;
+                }
+            }
+        }
+        (combo_part_max, max_hits)
+    }
+
     pub fn run(&mut self, frames: &[ReplayFrame]) {
         self.last_accepted_action = None;
         self.blocked_presses.clear();
         self.simulate_autoplay();
         if self.is_legacy_replay {
-            self.score
-                .configure_score_v1(self.score_multiplier_v1(), self.mod_mult_v1);
+            if self.score_v2 {
+                let (combo_part_max, max_hits) = self.compute_stable_score_v2_maxima();
+                self.score
+                    .configure_score_v2_stable(combo_part_max, max_hits, self.mod_mult_v1);
+            } else {
+                self.score
+                    .configure_score_v1(self.score_multiplier_v1(), self.mod_mult_v1);
+            }
         }
 
         let use_stable_replay_loop = self.is_legacy_replay
@@ -1900,6 +1940,7 @@ impl Engine {
                             };
                             let down_button = if action == Action::Left { 1 } else { 2 };
                             self.runtime[obj_idx].slider.stable_down_button = down_button;
+                            self.runtime[obj_idx].slider.stable_head_base_result = Some(base);
                             if self.runtime[obj_idx].slider.head_hit_action.is_none() {
                                 self.runtime[obj_idx].slider.head_hit_action = Some(action);
                             }
@@ -2074,7 +2115,23 @@ impl Engine {
                 .filter(|r| r.map(hit_result_ext::is_hit).unwrap_or(false))
                 .count();
 
-            let result = if hit_ticks == nested_len {
+            let result = if self.score_v2 {
+                // `b20190513` `SliderOsu.Hit` + `danser-go` `scorev2.go`: slider body
+                // accuracy is capped by the slider head's base timing judgement.
+                let head_base = self.runtime[obj_idx].slider.stable_head_base_result;
+                if hit_ticks == nested_len && head_base == Some(HitResult::Great) {
+                    HitResult::Great
+                } else if hit_ticks > 0
+                    && (hit_ticks as f64 / nested_len as f64) >= 0.5
+                    && matches!(head_base, Some(HitResult::Great | HitResult::Ok))
+                {
+                    HitResult::Ok
+                } else if hit_ticks > 0 {
+                    HitResult::Meh
+                } else {
+                    HitResult::Miss
+                }
+            } else if hit_ticks == nested_len {
                 HitResult::Great
             } else if hit_ticks == 0 {
                 HitResult::Miss
@@ -6826,5 +6883,162 @@ SliderTickRate:1
         assert_eq!(e.score.get_count(HitResult::Great), 1);
         assert!(e.snapshots.windows(2).all(|w| w[1].time > w[0].time));
         assert!(e.timeline.windows(2).all(|w| w[1].time >= w[0].time));
+    }
+
+    #[test]
+    fn stable_score_v2_slider_head_accuracy_and_scoring() {
+        use crate::mods::legacy_bits;
+
+        // 1. SS on circle + slider (no inner tick -> exact 1_000_000 without repeat/tick order overshoot) + spinner.
+        let osu_ss = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+200,200,2000,2,0,L|270:200,1,70
+256,192,3500,12,0,4000,0:0:0:0:
+";
+        let mut frames_ss = vec![
+            ReplayFrame { time: 500.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1050.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 2000.0, position: (200.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 2250.0, position: (270.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 2300.0, position: (270.0, 200.0), left: false, right: false, smoke: false },
+        ];
+        // Feed 60Hz frames across the spinner so SpunOut rotates through `3500..4016`.
+        let mut st = 3500.0;
+        while st <= 4016.0 {
+            frames_ss.push(ReplayFrame { time: st, position: (256.0, 192.0), left: false, right: false, smoke: false });
+            st += 16.0;
+        }
+        // SpunOut multiplies by 0.9 and adds `SmallBonus` (+100 per bonus spin).
+        let e_nm_so = run_map(osu_ss, legacy_bits::SCOREV2 | legacy_bits::SPUN_OUT, true, &frames_ss);
+        assert_eq!(e_nm_so.score.get_count(HitResult::Great), 3);
+        let bonus_nm = (e_nm_so.score.get_count(HitResult::SmallBonus) as i64) * 100;
+        assert_eq!(e_nm_so.score.classic_display_score(), crate::score::round_to_even((1_000_000 + bonus_nm) as f64 * 0.9) as i64);
+
+        let e_dt_nf_so = run_map(
+            osu_ss,
+            legacy_bits::SCOREV2 | legacy_bits::DOUBLETIME | legacy_bits::NOFAIL | legacy_bits::SPUN_OUT,
+            true,
+            &frames_ss,
+        );
+        assert_eq!(e_dt_nf_so.score.get_count(HitResult::Great), 3);
+        let bonus_dt = (e_dt_nf_so.score.get_count(HitResult::SmallBonus) as i64) * 100;
+        assert_eq!(
+            e_dt_nf_so.score.classic_display_score(),
+            crate::score::round_to_even((1_000_000 + bonus_dt) as f64 * 1.2 * 0.9) as i64
+        );
+
+        // No-spinner map checks exact 1_000_000 (NM) and 1_200_000 (DT|NF|SV2) without SO.
+        let osu_nospin = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+200,200,2000,2,0,L|270:200,1,70
+";
+        let frames_nospin = &frames_ss[..6];
+        assert_eq!(run_map(osu_nospin, legacy_bits::SCOREV2, true, frames_nospin).score.classic_display_score(), 1_000_000);
+        assert_eq!(
+            run_map(
+                osu_nospin,
+                legacy_bits::SCOREV2 | legacy_bits::DOUBLETIME | legacy_bits::NOFAIL,
+                true,
+                frames_nospin,
+            )
+            .score
+            .classic_display_score(),
+            1_200_000
+        );
+
+        // 2. Slider head accuracy capping (OD8 -> hit300=31, hit100=75, hit50=119).
+        let osu_slider = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+200,200,1000,2,0,L|340:200,1,140
+";
+        // Head hit at +50ms (Ok window), full ticks & tail hit -> Great in V1, Ok in V2.
+        let frames_head_ok = vec![
+            ReplayFrame { time: 500.0, position: (200.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1050.0, position: (200.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1250.0, position: (270.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1500.0, position: (340.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1550.0, position: (340.0, 200.0), left: false, right: false, smoke: false },
+        ];
+        assert_eq!(run_map(osu_slider, 0, true, &frames_head_ok).score.get_count(HitResult::Great), 1);
+        assert_eq!(run_map(osu_slider, legacy_bits::SCOREV2, true, &frames_head_ok).score.get_count(HitResult::Ok), 1);
+
+        // Head hit at +100ms (Meh window), full ticks & tail hit -> Meh in V2.
+        let frames_head_meh = vec![
+            ReplayFrame { time: 500.0, position: (200.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1100.0, position: (200.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1250.0, position: (270.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1500.0, position: (340.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1550.0, position: (340.0, 200.0), left: false, right: false, smoke: false },
+        ];
+        assert_eq!(run_map(osu_slider, legacy_bits::SCOREV2, true, &frames_head_meh).score.get_count(HitResult::Meh), 1);
+
+        // Short slider (no inner tick, nested_len=2): head missed, tail hit (1/2 = 0.5) -> Ok in V1, Meh in V2.
+        let osu_short = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+200,200,1000,2,0,L|270:200,1,70
+";
+        let frames_head_miss = vec![
+            ReplayFrame { time: 500.0, position: (270.0, 200.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1150.0, position: (270.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1250.0, position: (270.0, 200.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1300.0, position: (270.0, 200.0), left: false, right: false, smoke: false },
+        ];
+        assert_eq!(run_map(osu_short, 0, true, &frames_head_miss).score.get_count(HitResult::Ok), 1);
+        assert_eq!(run_map(osu_short, legacy_bits::SCOREV2, true, &frames_head_miss).score.get_count(HitResult::Meh), 1);
+
+        // 3. Lazer (!classic) replay stays isolated from stable ScoreV2.
+        let e_lazer = run_map(osu_nospin, legacy_bits::SCOREV2, false, frames_nospin);
+        assert_eq!(e_lazer.score.score_v2_stable(), 0);
     }
 }
