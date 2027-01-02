@@ -17,10 +17,19 @@ const BEZIER_QUANTIZATIONSQ: f32 = 0.25;
 const CATMULL_DETAIL: usize = 50;
 const CIRARC_DETAIL: f32 = 0.125;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StablePathLine {
+    pub time1: i64,
+    pub time2: i64,
+    pub p1: Vec2,
+    pub p2: Vec2,
+}
+
 pub(crate) struct StableSliderTiming {
     pub end_time: f64,
     pub tail_end_time: f64,
     pub repeat_times: Vec<f64>,
+    pub score_path: Vec<StablePathLine>,
 }
 
 #[inline]
@@ -29,8 +38,15 @@ fn add87(a: f32, b: f32) -> f32 {
 }
 
 #[inline]
-fn mul87(a: f32, b: f32) -> f32 {
+pub(crate) fn mul87(a: f32, b: f32) -> f32 {
     (a as f64 * b as f64) as f32
+}
+
+#[inline]
+pub(crate) fn dst_sq87(a: Vec2, b: Vec2) -> f32 {
+    let x = (b.x - a.x) as f64;
+    let y = (b.y - a.y) as f64;
+    (x * x + y * y) as f32
 }
 
 #[inline]
@@ -296,6 +312,7 @@ pub(crate) fn compute_stable_slider_timing(
             end_time: end,
             tail_end_time: end,
             repeat_times: Vec::new(),
+            score_path: Vec::new(),
         }
     };
 
@@ -391,19 +408,34 @@ pub(crate) fn compute_stable_slider_timing(
     let mut end_time = start_time.floor();
     let mut total_sd = 0.0f64;
     let mut repeat_times = Vec::with_capacity(span_count.saturating_sub(1));
+    let mut score_path = Vec::with_capacity(lines.len().saturating_mul(span_count));
     for span in 0..span_count {
         let reverse = span % 2 == 1;
         if reverse {
-            for &cl in custom_lengths.iter().rev() {
+            for (&(p1, p2), &cl) in lines.iter().zip(custom_lengths.iter()).rev() {
                 let clf = cl as f32 as f64;
-                cur_time += clf / velocity;
+                let progress = clf / velocity;
+                score_path.push(StablePathLine {
+                    time1: cur_time as i64,
+                    time2: (cur_time + progress) as i64,
+                    p1: p2,
+                    p2: p1,
+                });
+                cur_time += progress;
                 end_time = cur_time.floor();
                 total_sd += clf;
             }
         } else {
-            for &cl in &custom_lengths {
+            for (&(p1, p2), &cl) in lines.iter().zip(custom_lengths.iter()) {
                 let clf = cl as f32 as f64;
-                cur_time += clf / velocity;
+                let progress = clf / velocity;
+                score_path.push(StablePathLine {
+                    time1: cur_time as i64,
+                    time2: (cur_time + progress) as i64,
+                    p1,
+                    p2,
+                });
+                cur_time += progress;
                 end_time = cur_time.floor();
                 total_sd += clf;
             }
@@ -419,5 +451,42 @@ pub(crate) fn compute_stable_slider_timing(
         end_time,
         tail_end_time,
         repeat_times,
+        score_path,
     }
+}
+
+/// Evaluates the osu!stable slider ball position along `score_path` and applies
+/// HardRock reflection and stable stack offset (`danser-go` `Slider.PositionAt`
+/// + `objects.ModifyPosition`).
+pub(crate) fn stable_score_path_position(
+    score_path: &[StablePathLine],
+    time: f64,
+    hard_rock: bool,
+    stack_height: i32,
+    stable_radius: f32,
+) -> Option<Vec2> {
+    if score_path.is_empty() {
+        return None;
+    }
+
+    let idx = score_path.partition_point(|seg| (seg.time2 as f64) < time);
+    let seg = &score_path[idx.min(score_path.len() - 1)];
+
+    let mut pos = if seg.time2 <= seg.time1 {
+        seg.p2
+    } else {
+        let clamped = time.clamp(seg.time1 as f64, seg.time2 as f64);
+        let frac = (clamped - seg.time1 as f64) as f32 / (seg.time2 - seg.time1) as f32;
+        Vec2::new(
+            (seg.p2.x - seg.p1.x) * frac + seg.p1.x,
+            (seg.p2.y - seg.p1.y) * frac + seg.p1.y,
+        )
+    };
+
+    if hard_rock {
+        pos.y = PLAYFIELD_BASE_HEIGHT - pos.y;
+    }
+
+    let stack_offset = stack_height as f32 * stable_radius / 10.0;
+    Some(Vec2::new(pos.x - stack_offset, pos.y - stack_offset))
 }

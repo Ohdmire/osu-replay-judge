@@ -177,6 +177,8 @@ struct SliderRuntime {
     stable_tail_end_time: f64,
     /// osu!stable (`danser-go`) polyline-derived repeat timestamps (floored ms).
     stable_repeat_times: Vec<f64>,
+    /// osu!stable (`danser-go`) `scorePath` segments in unreflected coordinates.
+    stable_score_path: Vec<crate::stable_slider::StablePathLine>,
 }
 
 #[derive(Default)]
@@ -348,6 +350,8 @@ pub struct Engine {
     base_hp: f32,
     base_od: f32,
     base_cs: f32,
+    hard_rock: bool,
+    stable_radius: f32,
     mod_mult_v1: f64,
     stable_hit300: i64,
     stable_hit100: i64,
@@ -560,6 +564,7 @@ impl Engine {
                         stable_end_time: timing.end_time,
                         stable_tail_end_time: timing.tail_end_time,
                         stable_repeat_times: timing.repeat_times,
+                        stable_score_path: timing.score_path,
                         ..SliderRuntime::default()
                     }
                 }
@@ -638,6 +643,12 @@ impl Engine {
         let stable_hit100 = crate::beatmap::difficulty_range(od_f64, 140.0, 100.0, 60.0) as i64;
         let stable_hit50 = crate::beatmap::difficulty_range(od_f64, 200.0, 150.0, 100.0) as i64;
         let mod_mult_v1 = crate::score::mod_multiplier_v1(mods);
+        let stable_radius = (crate::beatmap::difficulty_range(
+            beatmap.difficulty.cs as f64,
+            54.4,
+            32.0,
+            9.6,
+        ) * 1.00041) as f32;
 
         Engine {
             objects: beatmap.objects,
@@ -661,6 +672,8 @@ impl Engine {
             base_hp,
             base_od,
             base_cs,
+            hard_rock: mods.hard_rock,
+            stable_radius,
             mod_mult_v1,
             stable_hit300,
             stable_hit100,
@@ -1697,29 +1710,35 @@ impl Engine {
         mouse_down_acceptable = mouse_down_acceptable || mouse_down_acceptable_swap;
 
         let was_sliding = self.runtime[obj_idx].slider.tracking;
-        let (ball, radius) = {
+        let ball = {
             let obj = &self.objects[obj_idx];
             let duration = match &obj.kind {
                 ProcKind::Slider { duration, .. } => *duration,
                 _ => return,
             };
-            let progress = if duration > 0.0 {
-                ((t - obj.start_time) / duration).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let ball = obj.stacked_position() + path_position_at(obj, progress);
-            let r = if was_sliding {
-                (obj.radius as f64) * (FOLLOW_AREA as f64)
-            } else {
-                obj.radius as f64
-            };
-            (ball, r)
+            crate::stable_slider::stable_score_path_position(
+                &self.runtime[obj_idx].slider.stable_score_path,
+                t,
+                self.hard_rock,
+                obj.stack_height,
+                self.stable_radius,
+            )
+            .unwrap_or_else(|| {
+                let progress = if duration > 0.0 {
+                    ((t - obj.start_time) / duration).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                obj.stacked_position() + path_position_at(obj, progress)
+            })
         };
 
-        let dx = self.cursor.x as f64 - ball.x as f64;
-        let dy = self.cursor.y as f64 - ball.y as f64;
-        let in_area = (dx * dx + dy * dy) < (radius * radius);
+        let mut radius = self.stable_radius;
+        if was_sliding {
+            radius = crate::stable_slider::mul87(radius, FOLLOW_AREA);
+        }
+        let in_area = crate::stable_slider::dst_sq87(self.cursor, ball)
+            < crate::stable_slider::mul87(radius, radius);
         let allowable = mouse_down_acceptable && in_area;
 
         if allowable && !was_sliding {
@@ -5745,5 +5764,162 @@ SliderTickRate:1
         assert_eq!(e.score.get_count(HitResult::SmallTickHit), 1);
         assert_eq!(e.score.get_count(HitResult::Great), 1);
         assert_eq!(e.score.highest_combo, 2);
+    }
+
+    #[test]
+    fn stable_slider_score_path_linear_late_entry_6891948660_258() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5.7
+CircleSize:4.2
+OverallDifficulty:8
+ApproachRate:9.2
+SliderMultiplier:1.69
+SliderTickRate:1
+[TimingPoints]
+1551,333.333333333333,4,2,1,40,1,0
+64217,-86.9565217391304,4,2,1,80,0,0
+[HitObjects]
+162,222,64717,2,0,L|172:119,1,97.1750018534661,2|0,0:0|0:0,0:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 64715.0, position: (169.0, 227.5), left: false, right: false, smoke: false },
+            ReplayFrame { time: 64743.0, position: (174.4, 237.4), left: false, right: false, smoke: false },
+            ReplayFrame { time: 64749.0, position: (174.4, 237.4), left: true, right: false, smoke: false },
+            ReplayFrame { time: 64769.0, position: (175.3, 241.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 64792.0, position: (175.3, 241.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 64817.0, position: (175.3, 222.1), left: true, right: false, smoke: false },
+            ReplayFrame { time: 64844.0, position: (178.0, 195.1), left: true, right: false, smoke: false },
+            ReplayFrame { time: 64867.0, position: (183.4, 172.6), left: true, right: false, smoke: false },
+            ReplayFrame { time: 64884.0, position: (186.1, 167.2), left: true, right: false, smoke: false },
+            ReplayFrame { time: 64893.0, position: (188.8, 165.4), left: true, right: false, smoke: false },
+            ReplayFrame { time: 64919.0, position: (194.2, 165.4), left: true, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 64 | 8, true, &frames);
+        assert_eq!(e.score.get_count(HitResult::Great), 0);
+        assert_eq!(e.score.get_count(HitResult::Ok), 1);
+        assert_eq!(e.score.get_count(HitResult::SmallTickHit), 0);
+        assert_eq!(e.score.highest_combo, 1);
+    }
+
+    #[test]
+    fn stable_slider_score_path_cirarc_late_entry_4534003627_856() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:6
+CircleSize:4
+OverallDifficulty:9.5
+ApproachRate:9.6
+SliderMultiplier:1.9
+SliderTickRate:1
+[TimingPoints]
+5541,300,4,2,5,60,1,0
+172041,-66.6666666666667,4,2,5,60,0,0
+[HitObjects]
+201,359,172191,2,0,P|179:331|175:296,1,71.2500027179719,8|8,0:0|0:0,0:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 172188.0, position: (230.3474, 348.3664), left: false, right: false, smoke: false },
+            ReplayFrame { time: 172204.0, position: (214.7073, 356.8665), left: false, right: false, smoke: false },
+            ReplayFrame { time: 172219.0, position: (215.7273, 355.8465), left: false, right: true, smoke: false },
+            ReplayFrame { time: 172221.0, position: (216.4073, 355.1665), left: false, right: true, smoke: false },
+            ReplayFrame { time: 172238.0, position: (220.1474, 349.0464), left: false, right: true, smoke: false },
+            ReplayFrame { time: 172255.0, position: (224.5675, 335.1062), left: false, right: true, smoke: false },
+            ReplayFrame { time: 172266.0, position: (227.6276, 319.8062), left: false, right: true, smoke: false },
+            ReplayFrame { time: 172271.0, position: (230.0076, 309.2662), left: false, right: true, smoke: false },
+            ReplayFrame { time: 172288.0, position: (242.9278, 270.5062), left: false, right: true, smoke: false },
+            ReplayFrame { time: 172305.0, position: (266.7278, 208.6263), left: false, right: true, smoke: false },
+            ReplayFrame { time: 172307.0, position: (271.8278, 197.4063), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 0, true, &frames);
+        assert_eq!(e.score.get_count(HitResult::Great), 0);
+        assert_eq!(e.score.get_count(HitResult::Ok), 1);
+        assert_eq!(e.score.get_count(HitResult::SmallTickHit), 0);
+        assert_eq!(e.score.highest_combo, 1);
+    }
+
+    #[test]
+    fn stable_slider_score_path_bezier_follow_break_980149958_150() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5.5
+CircleSize:4.2
+OverallDifficulty:9.6
+ApproachRate:9.4
+SliderMultiplier:1.8
+SliderTickRate:1
+[TimingPoints]
+83,342.857142857143,4,2,2,60,1,0
+74997,-57.1428571428571,4,2,2,90,0,1
+[HitObjects]
+116,283,74997,2,0,B|6:302|6:302|24:256,1,157.500001502037,2|8,0:0|3:0,0:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 74996.0, position: (121.3249, 290.1865), left: false, right: false, smoke: false },
+            ReplayFrame { time: 75010.0, position: (118.2449, 291.7265), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75013.0, position: (118.2449, 291.7265), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75029.0, position: (115.1649, 292.4966), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75046.0, position: (110.5449, 293.2666), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75062.0, position: (105.1549, 294.0366), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75079.0, position: (98.9949, 294.8066), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75096.0, position: (95.1449, 295.5766), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75112.0, position: (94.3749, 295.5766), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75115.0, position: (94.3749, 295.5766), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75129.0, position: (93.6049, 291.7265), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75146.0, position: (94.3749, 279.4064), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75164.0, position: (99.7649, 256.3064), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75168.0, position: (102.0749, 248.6064), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75179.0, position: (110.5449, 228.5864), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75197.0, position: (129.0249, 187.7765), left: false, right: true, smoke: false },
+            ReplayFrame { time: 75206.0, position: (139.8049, 163.9065), left: false, right: false, smoke: false },
+            ReplayFrame { time: 75213.0, position: (148.2749, 146.1965), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 0, true, &frames);
+        assert_eq!(e.score.get_count(HitResult::Great), 0);
+        assert_eq!(e.score.get_count(HitResult::Ok), 1);
+        assert_eq!(e.score.get_count(HitResult::SmallTickHit), 0);
+        assert_eq!(e.score.highest_combo, 1);
+    }
+
+    #[test]
+    fn stable_slider_score_path_hard_rock_and_reverse_span() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1
+SliderTickRate:1
+[TimingPoints]
+0,1000,4,2,1,60,1,0
+[HitObjects]
+100,100,1000,2,0,L|200:100,2,100,0|0|0,0:0|0:0|0:0,0:0:0:0:
+";
+        let e = run_map(osu, 16, true, &[]);
+        let sp = &e.runtime[0].slider.stable_score_path;
+        let r = e.stable_radius;
+        let p_fwd = crate::stable_slider::stable_score_path_position(sp, 1250.0, true, 0, r).unwrap();
+        assert!((p_fwd.x - 125.0).abs() < 1e-4);
+        assert!((p_fwd.y - 284.0).abs() < 1e-4);
+        let p_rev = crate::stable_slider::stable_score_path_position(sp, 2250.0, true, 0, r).unwrap();
+        assert!((p_rev.x - 175.0).abs() < 1e-4);
+        assert!((p_rev.y - 284.0).abs() < 1e-4);
+        let p_stack = crate::stable_slider::stable_score_path_position(sp, 2250.0, true, 2, r).unwrap();
+        let off = 2.0 * r / 10.0;
+        assert!((p_stack.x - (175.0 - off)).abs() < 1e-4);
+        assert!((p_stack.y - (284.0 - off)).abs() < 1e-4);
     }
 }
