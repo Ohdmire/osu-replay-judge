@@ -296,13 +296,31 @@ fn process_sub_segment_stable(segment: &[Vec2], path_type: PathType) -> Option<V
     }
 }
 
-/// Computes osu!stable slider `EndTime` and repeat timings using `danser-go`'s
-/// `NewMultiCurveT` + `calculateFollowPointsStable`.
+fn resolve_stable_scoring_distance(tick_distance: f64, slider_len: f64, length64: f64) -> f64 {
+    if !tick_distance.is_finite() || tick_distance <= 0.0 {
+        return 0.0;
+    }
+    let mut sd = if length64 > 0.0 && slider_len > 0.0 {
+        tick_distance.min(slider_len)
+    } else {
+        tick_distance
+    };
+    if sd > 0.0 && length64 / sd > 32_768.0 {
+        sd = length64 / 32_768.0;
+    }
+    sd
+}
+
+/// Computes osu!stable slider `EndTime`, repeat timings, and mid-slider tick
+/// timestamps using `danser-go`'s `NewMultiCurveT` + legacy slider tick walk
+/// (`while` loop with `10ms` end guard and `skip_tick` carry reset).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_stable_slider_timing(
     start_time: f64,
     pos: Vec2,
     path: &SliderPath,
     velocity: f64,
+    tick_distance: f64,
     span_count: usize,
     hard_rock: bool,
     fallback_end_time: f64,
@@ -370,7 +388,13 @@ pub(crate) fn compute_stable_slider_timing(
         length64 += dst87(p1, p2) as f64;
     }
 
+    let pre_trim_len = length64;
     let desired_len = path.expected_distance.unwrap_or(0.0).min(MAX_PATH_LENGTH);
+    let slider_len = if desired_len > 0.0 {
+        desired_len
+    } else {
+        pre_trim_len
+    };
     if length64 > 0.0 && desired_len != 0.0 {
         let mut diff = length64 - desired_len;
         while let Some((p1, p2)) = lines.last().copied() {
@@ -402,16 +426,22 @@ pub(crate) fn compute_stable_slider_timing(
         custom_lengths.push(length64 - prev_l);
     }
 
-    // Accumulate `EndTime` per segment (`slider.go:466-499`) and total float32
-    // scoring distance separately so `SliderEnd` (`tail_end_time - 36`) matches
-    // osu!stable's `StartTime + floor(float32(scoringLengthTotal) / velocity)`
-    // even when segment-summed `EndTime` differs by 1ms.
+    // Accumulate `EndTime` per segment (`slider.go:466-539`) and tick/repeat/tail
+    // timestamps along the float32 polyline (`while` loop with `10ms` end guard).
+    // `velocity` here is px/ms, so `10.0 * velocity` matches osu!stable's `0.01 * vel_px_per_sec`.
+    let scoring_dist = resolve_stable_scoring_distance(tick_distance, slider_len, length64);
+    let min_distance_from_end = 10.0 * velocity;
     let mut cur_time = start_time;
     let mut end_time = start_time.floor();
-    let mut total_sd = 0.0f64;
+    let mut tail_end_time = start_time.floor();
+    let mut scoring_length_total = 0.0f64;
+    let mut scoring_distance = 0.0f64;
     let mut repeat_times = Vec::with_capacity(span_count.saturating_sub(1));
+    let mut tick_times = Vec::new();
     let mut score_path = Vec::with_capacity(lines.len().saturating_mul(span_count));
     for span in 0..span_count {
+        let mut distance_to_end = length64;
+        let mut skip_tick = !(scoring_dist > 0.0);
         let reverse = span % 2 == 1;
         if reverse {
             for (&(p1, p2), &cl) in lines.iter().zip(custom_lengths.iter()).rev() {
@@ -425,7 +455,19 @@ pub(crate) fn compute_stable_slider_timing(
                 });
                 cur_time += progress;
                 end_time = cur_time.floor();
-                total_sd += clf;
+                scoring_distance += clf;
+                while scoring_distance >= scoring_dist && !skip_tick {
+                    scoring_length_total += scoring_dist;
+                    scoring_distance -= scoring_dist;
+                    distance_to_end -= scoring_dist;
+                    skip_tick = distance_to_end <= min_distance_from_end;
+                    if skip_tick {
+                        break;
+                    }
+                    let tick_time =
+                        start_time + ((scoring_length_total as f32 as f64) / velocity).floor();
+                    tick_times.push(tick_time);
+                }
             }
         } else {
             for (&(p1, p2), &cl) in lines.iter().zip(custom_lengths.iter()) {
@@ -439,22 +481,42 @@ pub(crate) fn compute_stable_slider_timing(
                 });
                 cur_time += progress;
                 end_time = cur_time.floor();
-                total_sd += clf;
+                scoring_distance += clf;
+                while scoring_distance >= scoring_dist && !skip_tick {
+                    scoring_length_total += scoring_dist;
+                    scoring_distance -= scoring_dist;
+                    distance_to_end -= scoring_dist;
+                    skip_tick = distance_to_end <= min_distance_from_end;
+                    if skip_tick {
+                        break;
+                    }
+                    let tick_time =
+                        start_time + ((scoring_length_total as f32 as f64) / velocity).floor();
+                    tick_times.push(tick_time);
+                }
             }
         }
+        scoring_length_total += scoring_distance;
+        let span_end_time = start_time + ((scoring_length_total as f32 as f64) / velocity).floor();
         if span + 1 < span_count {
-            let rt = start_time + ((total_sd as f32 as f64) / velocity).floor();
-            repeat_times.push(rt);
+            repeat_times.push(span_end_time);
+        } else {
+            tail_end_time = span_end_time;
+        }
+        if skip_tick {
+            scoring_distance = 0.0;
+        } else {
+            scoring_length_total -= scoring_dist - scoring_distance;
+            scoring_distance = scoring_dist - scoring_distance;
         }
     }
-    let tail_end_time = start_time + ((total_sd as f32 as f64) / velocity).floor();
 
     StableSliderTiming {
         end_time,
         tail_end_time,
         repeat_times,
         score_path,
-        tick_times: Vec::new(),
+        tick_times,
     }
 }
 
@@ -531,7 +593,7 @@ fn approximate_circular_arc_2015(a: Vec2, b: Vec2, c: Vec2) -> Vec<(Vec2, Vec2)>
     lines
 }
 
-/// Exact 2015 linear slider subdivision (`#Li.#Yi::#OY`, step size 10px).
+/// 2015 linear slider subdivision (step size 10px).
 fn process_linear_2015(points: &[Vec2]) -> Vec<(Vec2, Vec2)> {
     let mut lines = Vec::new();
     for i in 1..points.len() {
@@ -549,7 +611,7 @@ fn process_linear_2015(points: &[Vec2]) -> Vec<(Vec2, Vec2)> {
     lines
 }
 
-/// Exact 2015 `#Li.#Yi::#OY` slider curve generation, trimming, span walk, and tick timestamps.
+/// 2015 slider curve generation, trimming, span walk, and tick timestamps.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_stable_slider_timing_2015(
     start_time: f64,
@@ -559,7 +621,7 @@ pub(crate) fn compute_stable_slider_timing_2015(
     span_count: usize,
     hard_rock: bool,
     beatmap_version: i32,
-    tick_distance: Option<f64>,
+    tick_distance: f64,
     fallback_end_time: f64,
 ) -> StableSliderTiming {
     let fallback = || {
@@ -636,7 +698,14 @@ pub(crate) fn compute_stable_slider_timing_2015(
         length64 += dst87(p1, p2) as f64;
     }
 
+    let pre_trim_len = length64;
+    // 2015-era sliders intentionally do not clamp `desired_len` to `MAX_PATH_LENGTH`.
     let desired_len = path.expected_distance.unwrap_or(0.0);
+    let slider_len = if desired_len > 0.0 {
+        desired_len
+    } else {
+        pre_trim_len
+    };
     if length64 > 0.0 && desired_len != 0.0 {
         let mut diff = length64 - desired_len;
         while let Some((p1, p2)) = lines.last().copied() {
@@ -659,7 +728,7 @@ pub(crate) fn compute_stable_slider_timing_2015(
         return fallback();
     }
 
-    let scoring_dist = tick_distance.map(|td| td.min(desired_len)).unwrap_or(0.0);
+    let scoring_dist = resolve_stable_scoring_distance(tick_distance, slider_len, pre_trim_len);
     let num20 = lines.len();
     let mut cur_time = start_time;
     let mut total_sd = 0.0f64;

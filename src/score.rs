@@ -221,7 +221,7 @@ pub struct ScoreProcessor {
     score_mult_v1: f64,
     mod_mult_v1: f64,
 
-    // Real osu!stable ScoreV2 state (`b20190513` / `danser-go` `scorev2.go`).
+    // Legacy ScoreV2 state (`danser-go` `scorev2.go`).
     use_stable_score_v2: bool,
     v2_combo_part: f64,
     v2_combo_part_max: f64,
@@ -320,7 +320,7 @@ impl ScoreProcessor {
         self.score_v1 = 0;
     }
 
-    /// Enables real osu!stable ScoreV2 tracking (`b20190513` / `danser-go` `scorev2.go`).
+    /// Enables legacy ScoreV2 tracking (`danser-go` `scorev2.go`).
     pub fn configure_score_v2_stable(&mut self, combo_part_max: f64, max_hits: i64, mod_mult_v2: f64) {
         self.use_score_v1 = false;
         self.use_stable_score_v2 = true;
@@ -449,8 +449,7 @@ impl ScoreProcessor {
         }
         self.highest_combo = self.highest_combo.max(self.combo);
 
-        // `b20190513` ScoreV2 (`#=zw6SFAWaf2iqGQk49EQ52vFOEo8zYn8z7kn$zQNaH3az__O1g0Q==` /
-        // `danser-go` `scorev2.go`): update AFTER combo update.
+        // ScoreV2: update score after combo update.
         if self.use_stable_score_v2 {
             let score_val: i64 = match result {
                 HitResult::LargeTickHit => if is_slider_tick { 10 } else { 30 },
@@ -818,7 +817,6 @@ mod tests {
         combo_part_max += 300.0 * (1.0 + combo as f64 / 10.0);
         let max_hits = 3i64;
 
-        // Exact match with `b20190513` `RulesetOsu.CalculateDrainRate` / `danser-go` `scorev2.go`:
         // `combo_part_max` emits head+repeats+tail (30) before inner ticks (10).
         let run_ss = |bits: u32, with_bonus: bool, real_order: bool| {
             let mods = Mods::from_legacy(bits | legacy_bits::SCOREV2, true).unwrap();

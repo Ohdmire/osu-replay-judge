@@ -140,15 +140,44 @@ pub fn compute_drain_rate_stable_for_version(
 }
 
 /// Version- and client-era-aware variant of [`compute_drain_rate_stable`].
-/// When `check_overkill` is `false` (2015 `b20150101` `#gi.#fi::#vT`), the
-/// solver uses a single `if` break check per object and skips the post-object
-/// slider/spinner overkill guard. Breaks with duration `<= 650ms` are ignored.
+/// When `check_overkill` is `false` (pre-20190510),
+/// the post-object slider/spinner overkill guard is skipped.
+/// When `check_overkill` is `false`, this wrapper also ignores breaks with
+/// duration `<= 650ms`. Use [`compute_drain_rate_stable_for_era`] when the
+/// `650ms` break cutoff (`<= 2015`) and overkill guard (`< 20190510`) differ
+/// (e.g., `2016–2019.05.09` replays).
 pub fn compute_drain_rate_stable_with_options(
     objects: &[StableHealthObject],
     drain_start: f64,
     breaks: &[(f64, f64)],
     hp_drain: f64,
     beatmap_version: i32,
+    check_overkill: bool,
+) -> (f64, f64, f64) {
+    compute_drain_rate_stable_for_era(
+        objects,
+        drain_start,
+        breaks,
+        hp_drain,
+        beatmap_version,
+        !check_overkill,
+        check_overkill,
+    )
+}
+
+/// Full era-aware variant of [`compute_drain_rate_stable`] separating the
+/// `650ms` break duration filter (`ignore_eq_650`: `b1 - b0 > 650.0` for 2015
+/// vs `>= 650.0` for 2016+) from the post-object overkill guard
+/// (`check_overkill`: enabled for `20190510+`).
+///
+/// Breaks are sorted by start time and checked with a single `if` per object.
+pub fn compute_drain_rate_stable_for_era(
+    objects: &[StableHealthObject],
+    drain_start: f64,
+    breaks: &[(f64, f64)],
+    hp_drain: f64,
+    beatmap_version: i32,
+    ignore_eq_650: bool,
     check_overkill: bool,
 ) -> (f64, f64, f64) {
     if objects.is_empty() {
@@ -164,14 +193,14 @@ pub fn compute_drain_rate_stable_with_options(
         .iter()
         .copied()
         .filter(|&(b0, b1)| {
-            if check_overkill {
-                b1 - b0 >= 650.0
-            } else {
+            if ignore_eq_650 {
                 b1 - b0 > 650.0
+            } else {
+                b1 - b0 >= 650.0
             }
         })
         .collect();
-    breaks.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    breaks.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
 
     let mut passive_drain = 0.00025f64; // 0.05 / 200.0
     let mut mult_normal = 1.0f64;
@@ -192,33 +221,17 @@ pub fn compute_drain_rate_stable_with_options(
 
         for obj in objects {
             let mut break_time = 0.0f64;
-            let mut break_cursor = last_time;
-            if check_overkill {
-                while current_break < breaks.len() && breaks[current_break].1 <= obj.start {
-                    let (b0, b1) = breaks[current_break];
-                    if b0 >= last_time {
-                        if beatmap_version < 8 {
-                            // Match `danser-go` v < 8 (`healthprocessor.go`):
-                            // subtract only the break length so both `[last_time, b0]`
-                            // and `[b1, obj.start]` drain.
-                            if b1 > break_cursor {
-                                break_time += b1 - b0.max(break_cursor);
-                                break_cursor = b1;
-                            }
-                        } else {
-                            // Match `danser-go` v8+ (`healthprocessor.go`): skip up to the
-                            // break's end so `[pause.End, obj.start]` continues draining.
-                            last_time = b1;
-                        }
-                    }
-                    current_break += 1;
-                }
-            } else if current_break < breaks.len() {
+            if current_break < breaks.len() {
                 let (b0, b1) = breaks[current_break];
                 if b0 >= last_time && b1 <= obj.start {
                     if beatmap_version < 8 {
+                        // Match `danser-go` v < 8 (`healthprocessor.go`):
+                        // subtract only the break length so both `[last_time, b0]`
+                        // and `[b1, obj.start]` drain.
                         break_time = b1 - b0;
                     } else {
+                        // Match v8+ drain calculation: skip up to `b1` so
+                        // `[pause.End, obj.start]` continues draining.
                         last_time = b1;
                     }
                     current_break += 1;
@@ -701,5 +714,19 @@ mod tests {
         let (d_2015, _, _) = compute_drain_rate_stable_with_options(&long_slider, 500.0, &[], 10.0, 14, false);
         let (d_modern, _, _) = compute_drain_rate_stable_with_options(&long_slider, 500.0, &[], 10.0, 14, true);
         assert!(d_2015 >= d_modern, "expected 2015 drain ({d_2015}) >= modern overkill-guarded drain ({d_modern})");
+    }
+
+    #[test]
+    fn stable_hp_era_separates_650ms_break_from_overkill() {
+        let objs = vec![
+            StableHealthObject { start: 1000.0, end: 1000.0, slider_repeats: 0, slider_ticks: 0, spinner_spins: 0, is_combo_end: false },
+            StableHealthObject { start: 10000.0, end: 10000.0, slider_repeats: 0, slider_ticks: 0, spinner_spins: 0, is_combo_end: true },
+        ];
+        // No break vs exact 650ms break in 2015 (ignore_eq_650=true) vs 2016-2019.05.09 (ignore_eq_650=false, check_overkill=false).
+        let (d_none, _, _) = compute_drain_rate_stable_for_era(&objs, 500.0, &[], 5.0, 14, true, false);
+        let (d_2015, _, _) = compute_drain_rate_stable_for_era(&objs, 500.0, &[(3000.0, 3650.0)], 5.0, 14, true, false);
+        let (d_2018, _, _) = compute_drain_rate_stable_for_era(&objs, 500.0, &[(3000.0, 3650.0)], 5.0, 14, false, false);
+        assert!((d_none - d_2015).abs() < 1e-12, "2015 must ignore 650ms break");
+        assert!(d_2018 > d_none, "2016-2019.05.09 must treat 650ms break as valid: {d_2018} vs {d_none}");
     }
 }
