@@ -1023,10 +1023,29 @@ impl Engine {
                 .configure_score_v1(self.score_multiplier_v1(), self.mod_mult_v1);
         }
 
+        let use_stable_replay_loop = self.is_legacy_replay
+            && self.classic_slider_behaviour
+            && !self.relax
+            && !self.autopilot
+            && !self.autoplay;
+
         let generated_auto;
+        let sanitized_frames;
         let frames = if self.autoplay && frames.is_empty() {
             generated_auto = crate::auto::generate_from_objects(&self.objects, self.od, self.rate, false);
             &generated_auto[..]
+        } else if !use_stable_replay_loop && frames.windows(2).any(|w| w[1].time < w[0].time) {
+            let mut filtered = Vec::with_capacity(frames.len());
+            let mut last_time = f64::NEG_INFINITY;
+            for f in frames {
+                if f.time < last_time {
+                    continue;
+                }
+                last_time = f.time;
+                filtered.push(f.clone());
+            }
+            sanitized_frames = filtered;
+            &sanitized_frames[..]
         } else {
             frames
         };
@@ -1058,11 +1077,6 @@ impl Engine {
         // few ms) are phase-sensitive: the phase must be canonical to
         // match lazer's clock lattice, whose frames tick at multiples of
         // 1000/60 from zero.
-        let use_stable_replay_loop = self.is_legacy_replay
-            && self.classic_slider_behaviour
-            && !self.relax
-            && !self.autopilot
-            && !self.autoplay;
 
         let frame_step = SIXTY_FRAME_TIME * if self.rate > 0.0 { self.rate } else { 1.0 };
         let grid_start = (gameplay_start / frame_step).ceil() * frame_step;
@@ -1133,36 +1147,36 @@ impl Engine {
                     } else {
                         reference
                     };
-                    let proposed = if self.has_active_slider(stable_target)
+                    let mut proposed = if self.has_active_slider(stable_target)
                         && (stable_target - manual) > SLIDER_SUBSTEP_MS + 1e-9
                     {
                         manual + SLIDER_SUBSTEP_MS
                     } else {
                         stable_target
                     };
+                    if let Some(ev_t) = self.next_active_slider_event_time(manual, proposed) {
+                        proposed = ev_t;
+                    }
 
                     let (update_time, consumed_range) = if next_frame < frames.len() && frames[next_frame].time <= proposed {
                         let start = next_frame;
                         let t = frames[start].time;
                         next_frame += 1;
-                        // Batch only consecutive zero-delta (dt == 0) gameplay key-change
-                        // frames (comparing Left/Right, excluding Smoke):
-                        // - In osu!lazer, input events (`OnPressed`/`OnReleased`) always run
-                        //   before `Update()`. Two consecutive key-change frames at the same
-                        //   integer ms represent one input-phase key swap (e.g. score
-                        //   8174143057's `k=1 -> 0 -> 2`), so batching keeps tracking alive.
-                        // - A key-unchanged frame comes from `Update()` (judgement/periodic/
-                        //   move recording), so a following `dt == 0` frame (e.g. score
-                        //   8189502061's `#943` `S -> C` release or `#160` `S -> S` delayed
-                        //   tail after head miss) belongs to a separate game frame and must
-                        //   run its own `tick_objects` pass.
-                        if is_key_change_frame(frames, start) {
-                            while next_frame < frames.len()
-                                && frames[next_frame].time == t
-                                && is_key_change_frame(frames, next_frame)
-                            {
-                                next_frame += 1;
-                            }
+                        // Batch only a same-timestamp (dt == 0) key-swap sequence where a key
+                        // release drops to no gameplay keys held and is immediately followed by
+                        // a press at the same integer ms (e.g. `k=1 -> 0 -> 2` in score
+                        // 8174143057). Do NOT batch `0 -> k -> 0` (same-ms press + release),
+                        // which must run `tick_objects` while the key is held before releasing,
+                        // and do NOT batch non-key-change frames (`S -> C` / `S -> S`).
+                        let start_is_release_to_empty = is_key_change_frame(frames, start)
+                            && !frames[start].left
+                            && !frames[start].right;
+                        if start_is_release_to_empty
+                            && next_frame < frames.len()
+                            && frames[next_frame].time == t
+                            && (frames[next_frame].left || frames[next_frame].right)
+                        {
+                            next_frame += 1;
                         }
                         (t, Some(start..next_frame))
                     } else {
@@ -3074,6 +3088,44 @@ impl Engine {
             }
         }
         false
+    }
+
+    fn next_active_slider_event_time(&self, after: f64, limit: f64) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        let mut consider = |cand: f64| {
+            if cand > after && cand < limit && best.is_none_or(|b| cand < b) {
+                best = Some(cand);
+            }
+        };
+
+        for &idx in &self.active_sliders {
+            if self.slider_all_judged(idx) {
+                continue;
+            }
+            let obj = &self.objects[idx];
+            for (n_idx, n) in nested_of(obj).iter().enumerate() {
+                if self.runtime[idx].nested_judged[n_idx] {
+                    continue;
+                }
+                match n.kind {
+                    NestedKind::Tick | NestedKind::Repeat => consider(n.time),
+                    NestedKind::Tail => {
+                        let mut tail_open = n.time + TAIL_LENIENCY;
+                        while tail_open - n.time < TAIL_LENIENCY {
+                            tail_open = tail_open.next_up();
+                        }
+                        consider(tail_open);
+                        consider(n.time);
+                    }
+                    NestedKind::Head => {}
+                }
+            }
+            if !self.runtime[idx].judged {
+                consider(obj.end_time);
+            }
+        }
+
+        best
     }
 
     fn top_level_all_judged(&self, obj_idx: usize) -> bool {
@@ -5921,5 +5973,119 @@ SliderTickRate:1
         let off = 2.0 * r / 10.0;
         assert!((p_stack.x - (175.0 - off)).abs() < 1e-4);
         assert!((p_stack.y - (284.0 - off)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn lazer_slider_exact_tail_event_time_hits_7122771058_236() {
+        // Score 7122771058 obj[236]: GetPrecisionAdjustedBeatLength yields
+        // end_time ≈ 59164.000009, tail_open ≈ 59128.000009. Keyframe 59128 is
+        // inside the follow circle (+1.09px), while 59129 is already outside.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:6
+CircleSize:4
+OverallDifficulty:9
+ApproachRate:9.6
+SliderMultiplier:1.77
+SliderTickRate:1
+[TimingPoints]
+1264,300,4,2,1,50,1,0
+58864,-95.2380952380952,4,2,2,85,0,1
+[HitObjects]
+488,212,58864,6,0,P|504:121|471:36,1,185.85,14|0,3:2|3:0,0:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 58848.0, position: (463.0, 220.66667), left: false, right: false, smoke: false },
+            ReplayFrame { time: 58858.0, position: (463.0, 220.66667), left: true, right: false, smoke: false },
+            ReplayFrame { time: 58876.0, position: (463.6667, 218.66667), left: true, right: false, smoke: false },
+            ReplayFrame { time: 58892.0, position: (465.6667, 210.33333), left: true, right: false, smoke: false },
+            ReplayFrame { time: 58909.0, position: (472.0, 198.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 58926.0, position: (480.6667, 183.33333), left: true, right: false, smoke: false },
+            ReplayFrame { time: 58943.0, position: (486.3333, 170.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 58960.0, position: (488.6667, 154.33334), left: true, right: false, smoke: false },
+            ReplayFrame { time: 58978.0, position: (488.6667, 136.66667), left: true, right: false, smoke: false },
+            ReplayFrame { time: 58995.0, position: (487.6667, 118.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 59012.0, position: (486.6667, 101.33334), left: true, right: false, smoke: false },
+            ReplayFrame { time: 59029.0, position: (482.6667, 81.33334), left: true, right: false, smoke: false },
+            ReplayFrame { time: 59046.0, position: (476.3333, 65.66667), left: true, right: false, smoke: false },
+            ReplayFrame { time: 59063.0, position: (466.0, 50.333344), left: true, right: false, smoke: false },
+            ReplayFrame { time: 59080.0, position: (453.3333, 42.000008), left: true, right: false, smoke: false },
+            ReplayFrame { time: 59097.0, position: (435.0, 39.66668), left: true, right: false, smoke: false },
+            ReplayFrame { time: 59115.0, position: (415.0, 48.66668), left: true, right: false, smoke: false },
+            ReplayFrame { time: 59128.0, position: (397.3333, 65.66667), left: true, right: false, smoke: false },
+            ReplayFrame { time: 59145.0, position: (369.0, 99.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 59162.0, position: (337.0, 138.33334), left: true, right: false, smoke: false },
+            ReplayFrame { time: 59165.0, position: (333.33334, 142.66667), left: true, right: false, smoke: false },
+            ReplayFrame { time: 59181.0, position: (305.6667, 178.0), left: true, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 0, false, &frames);
+        assert_eq!(e.score.get_count(HitResult::SliderTailHit), 1);
+        assert_eq!(e.score.get_count(HitResult::Great), 1);
+        assert_eq!(e.score.highest_combo, 2);
+    }
+
+    #[test]
+    fn lazer_zero_delta_tap_and_release_preserves_held_tick() {
+        // Ultra-short slider: duration = 30ms (end = 1030, tail_leniency opens at 994).
+        // A same-timestamp `0 -> Left -> 0` tap-and-release at t=1000 must run
+        // tick_objects while Left is held so the tail hits before releasing.
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:9
+ApproachRate:9.5
+SliderMultiplier:1
+SliderTickRate:1
+[TimingPoints]
+0,1000,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,2,0,L|103:100,1,3
+";
+        let frames = vec![
+            ReplayFrame { time: 995.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1050.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 0, false, &frames);
+        assert_eq!(e.score.get_count(HitResult::Great), 1);
+        assert_eq!(e.score.get_count(HitResult::SliderTailHit), 1);
+        assert_eq!(e.score.highest_combo, 2);
+    }
+
+    #[test]
+    fn lazer_loop_drops_backwards_time_frames_monotonically() {
+        let osu = "\
+osu file format v14
+[General]
+Mode: 0
+[Difficulty]
+HPDrainRate:5
+CircleSize:4
+OverallDifficulty:9
+ApproachRate:9.5
+SliderMultiplier:1.4
+SliderTickRate:1
+[TimingPoints]
+0,500,4,1,0,100,1,0
+[HitObjects]
+100,100,1000,1,0,0:0:0:0:
+";
+        let frames = vec![
+            ReplayFrame { time: 1000.0, position: (100.0, 100.0), left: true, right: false, smoke: false },
+            ReplayFrame { time: 999.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+            ReplayFrame { time: 1020.0, position: (100.0, 100.0), left: false, right: false, smoke: false },
+        ];
+        let e = run_map(osu, 0, false, &frames);
+        assert_eq!(e.score.get_count(HitResult::Great), 1);
+        assert!(e.snapshots.windows(2).all(|w| w[1].time > w[0].time));
+        assert!(e.timeline.windows(2).all(|w| w[1].time >= w[0].time));
     }
 }
