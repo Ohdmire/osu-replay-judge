@@ -30,6 +30,7 @@ pub(crate) struct StableSliderTiming {
     pub tail_end_time: f64,
     pub repeat_times: Vec<f64>,
     pub score_path: Vec<StablePathLine>,
+    pub tick_times: Vec<f64>,
 }
 
 #[inline]
@@ -313,6 +314,7 @@ pub(crate) fn compute_stable_slider_timing(
             tail_end_time: end,
             repeat_times: Vec::new(),
             score_path: Vec::new(),
+            tick_times: Vec::new(),
         }
     };
 
@@ -452,6 +454,310 @@ pub(crate) fn compute_stable_slider_timing(
         tail_end_time,
         repeat_times,
         score_path,
+        tick_times: Vec::new(),
+    }
+}
+
+/// Exact `#gb.#2m::#thb` (inclusive `0..=num`) and `#gb.#2m::#uhb` (v9 `0..num`)
+/// uniform De Casteljau bezier approximation used in 2015 osu!stable.
+fn approximate_bezier_2015(control_points: &[Vec2], v9_off_by_one: bool) -> Vec<Vec2> {
+    let count = control_points.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut work = vec![Vec2::ZERO; count];
+    let num = 50 * count;
+    let end = if v9_off_by_one { num } else { num + 1 };
+    let mut out = Vec::with_capacity(end);
+    for i in 0..end {
+        work.copy_from_slice(control_points);
+        let t = i as f32 / num as f32;
+        for k in 0..count {
+            for l in 0..(count - k - 1) {
+                let a = work[l];
+                let b = work[l + 1];
+                work[l] = Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+            }
+        }
+        out.push(work[0]);
+    }
+    out
+}
+
+/// Exact 2015 `#gb.#2m::#xhb` circular arc approximation using `f32` center/radius
+/// and `6.283180236816406` angle wrap constant.
+fn approximate_circular_arc_2015(a: Vec2, b: Vec2, c: Vec2) -> Vec<(Vec2, Vec2)> {
+    let d = 2.0f32 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+    if d == 0.0 || !d.is_finite() {
+        return process_linear_2015(&[a, b, c]);
+    }
+    let a_sq = a.x * a.x + a.y * a.y;
+    let b_sq = b.x * b.x + b.y * b.y;
+    let c_sq = c.x * c.x + c.y * c.y;
+    let centre = Vec2::new(
+        (a_sq * (b.y - c.y) + b_sq * (c.y - a.y) + c_sq * (a.y - b.y)) / d,
+        (a_sq * (c.x - b.x) + b_sq * (a.x - c.x) + c_sq * (b.x - a.x)) / d,
+    );
+    let r = ((a.x - centre.x) * (a.x - centre.x) + (a.y - centre.y) * (a.y - centre.y)).sqrt();
+    let angle_of = |pt: Vec2| (pt.y as f64 - centre.y as f64).atan2(pt.x as f64 - centre.x as f64);
+    let t_initial = angle_of(a);
+    let mut t_mid = angle_of(b);
+    let mut t_final = angle_of(c);
+    const TWO_PI_2015: f64 = 6.283180236816406;
+    while t_mid < t_initial {
+        t_mid += TWO_PI_2015;
+    }
+    while t_final < t_initial {
+        t_final += TWO_PI_2015;
+    }
+    if t_mid > t_final {
+        t_final -= TWO_PI_2015;
+    }
+    let arc_len = ((t_final - t_initial) * r as f64).abs();
+    let num8 = (arc_len * 0.125) as i32;
+    let mut lines = Vec::with_capacity((num8.max(1)) as usize);
+    let mut prev = a;
+    for k in 1..num8 {
+        let ratio = k as f64 / num8 as f64;
+        let theta = t_final * ratio + t_initial * (1.0 - ratio);
+        let pt = Vec2::new(
+            (theta.cos() * r as f64) as f32 + centre.x,
+            (theta.sin() * r as f64) as f32 + centre.y,
+        );
+        lines.push((prev, pt));
+        prev = pt;
+    }
+    lines.push((prev, c));
+    lines
+}
+
+/// Exact 2015 linear slider subdivision (`#Li.#Yi::#OY`, step size 10px).
+fn process_linear_2015(points: &[Vec2]) -> Vec<(Vec2, Vec2)> {
+    let mut lines = Vec::new();
+    for i in 1..points.len() {
+        let a = points[i - 1];
+        let b = points[i];
+        let n = ((dst87(a, b) as i32) / 10).max(1);
+        for m in 0..n {
+            let f0 = m as f32 / n as f32;
+            let f1 = (m + 1) as f32 / n as f32;
+            let p0 = Vec2::new(a.x + (b.x - a.x) * f0, a.y + (b.y - a.y) * f0);
+            let p1 = Vec2::new(a.x + (b.x - a.x) * f1, a.y + (b.y - a.y) * f1);
+            lines.push((p0, p1));
+        }
+    }
+    lines
+}
+
+/// Exact 2015 `#Li.#Yi::#OY` slider curve generation, trimming, span walk, and tick timestamps.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_stable_slider_timing_2015(
+    start_time: f64,
+    pos: Vec2,
+    path: &SliderPath,
+    velocity: f64,
+    span_count: usize,
+    hard_rock: bool,
+    beatmap_version: i32,
+    tick_distance: Option<f64>,
+    fallback_end_time: f64,
+) -> StableSliderTiming {
+    let fallback = || {
+        let end = fallback_end_time.trunc();
+        StableSliderTiming {
+            end_time: end,
+            tail_end_time: end,
+            repeat_times: Vec::new(),
+            score_path: Vec::new(),
+            tick_times: Vec::new(),
+        }
+    };
+
+    if path.control_points.is_empty() || span_count == 0 || !velocity.is_finite() || velocity <= 0.0 {
+        return fallback();
+    }
+
+    let orig_head = if hard_rock {
+        Vec2::new(pos.x, PLAYFIELD_BASE_HEIGHT - pos.y)
+    } else {
+        pos
+    };
+    let abs_points: Vec<Vec2> = path
+        .control_points
+        .iter()
+        .map(|cp| {
+            let rel = if hard_rock {
+                Vec2::new(cp.position.x, -cp.position.y)
+            } else {
+                cp.position
+            };
+            orig_head + rel
+        })
+        .collect();
+
+    let first_kind = path.control_points[0].kind.unwrap_or(PathType::BEZIER);
+    let mut lines: Vec<(Vec2, Vec2)> = Vec::new();
+
+    match first_kind.spline {
+        SplineType::Catmull => {
+            let pts = process_catmull_stable(&abs_points);
+            for j in 0..pts.len().saturating_sub(1) {
+                lines.push((pts[j], pts[j + 1]));
+            }
+        }
+        SplineType::Linear => {
+            lines = process_linear_2015(&abs_points);
+        }
+        SplineType::PerfectCurve => {
+            let use_linear = abs_points.len() < 3
+                || (abs_points.len() == 3 && {
+                    let (a, b, c) = (abs_points[0], abs_points[1], abs_points[2]);
+                    ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)) == 0.0f32
+                });
+            if use_linear {
+                lines = process_linear_2015(&abs_points);
+            } else if abs_points.len() == 3 {
+                lines = approximate_circular_arc_2015(abs_points[0], abs_points[1], abs_points[2]);
+            } else {
+                build_bezier_2015_segments(&path.control_points, &abs_points, beatmap_version, &mut lines);
+            }
+        }
+        SplineType::Bezier | SplineType::BSpline => {
+            build_bezier_2015_segments(&path.control_points, &abs_points, beatmap_version, &mut lines);
+        }
+    }
+
+    if lines.is_empty() {
+        return fallback();
+    }
+
+    let mut length64 = 0.0f64;
+    for &(p1, p2) in &lines {
+        length64 += dst87(p1, p2) as f64;
+    }
+
+    let desired_len = path.expected_distance.unwrap_or(0.0);
+    if length64 > 0.0 && desired_len != 0.0 {
+        let mut diff = length64 - desired_len;
+        while let Some((p1, p2)) = lines.last().copied() {
+            let l87 = dst87(p1, p2);
+            if (l87 as f64) > diff + MIN_PART_WIDTH {
+                if p1 != p2 {
+                    let nor = nor87(p2 - p1);
+                    let scl = l87 - diff as f32;
+                    let pt = Vec2::new(p1.x + mul87(nor.x, scl), p1.y + mul87(nor.y, scl));
+                    *lines.last_mut().unwrap() = (p1, pt);
+                }
+                break;
+            }
+            diff -= l87 as f64;
+            lines.pop();
+        }
+    }
+
+    if lines.is_empty() {
+        return fallback();
+    }
+
+    let scoring_dist = tick_distance.map(|td| td.min(desired_len)).unwrap_or(0.0);
+    let num20 = lines.len();
+    let mut cur_time = start_time;
+    let mut total_sd = 0.0f64;
+    let mut num29 = 0.0f64;
+    let mut num31 = 0.0f64;
+    let mut repeat_times = Vec::with_capacity(span_count.saturating_sub(1));
+    let mut tick_times = Vec::new();
+    let mut score_path = Vec::with_capacity(num20.saturating_mul(span_count));
+
+    for span in 0..span_count {
+        let reverse = span % 2 == 1;
+        let mut flag5 = false;
+        for seg_idx in 0..num20 {
+            let (raw_p1, raw_p2) = if reverse {
+                lines[num20 - 1 - seg_idx]
+            } else {
+                lines[seg_idx]
+            };
+            let (p1, p2) = if reverse {
+                (raw_p2, raw_p1)
+            } else {
+                (raw_p1, raw_p2)
+            };
+            let dist_f = dst87(p1, p2);
+            let progress = (dist_f as f64) / velocity;
+            score_path.push(StablePathLine {
+                time1: cur_time as i64,
+                time2: (cur_time + progress) as i64,
+                p1,
+                p2,
+            });
+            cur_time += progress;
+            total_sd += dist_f as f64;
+            num31 += dist_f as f64;
+            if scoring_dist > 0.0 && (num31 >= scoring_dist || (seg_idx == num20 - 1 && !flag5)) {
+                num29 += scoring_dist.min(num31);
+                let pt_time = (start_time + (num29 as f32 as f64) / velocity).trunc();
+                if seg_idx == num20 - 1 {
+                    num29 -= scoring_dist - num31;
+                    num31 = scoring_dist - num31;
+                    flag5 = true;
+                } else {
+                    num31 -= scoring_dist.min(num31);
+                    tick_times.push(pt_time);
+                }
+            }
+        }
+        if span + 1 < span_count {
+            let rt = start_time + ((total_sd as f32 as f64) / velocity).floor();
+            repeat_times.push(rt);
+        }
+    }
+
+    let end_time = cur_time.floor();
+    let tail_end_time = start_time + ((total_sd as f32 as f64) / velocity).floor();
+
+    StableSliderTiming {
+        end_time,
+        tail_end_time,
+        repeat_times,
+        score_path,
+        tick_times,
+    }
+}
+
+fn build_bezier_2015_segments(
+    control_points: &[crate::path::PathControlPoint],
+    abs_points: &[Vec2],
+    beatmap_version: i32,
+    lines: &mut Vec<(Vec2, Vec2)>,
+) {
+    let mut start = 0usize;
+    for i in 0..control_points.len() {
+        if control_points[i].kind.is_none() && i + 1 < control_points.len() {
+            continue;
+        }
+        let segment = &abs_points[start..=i];
+        if segment.len() >= 2 {
+            if beatmap_version > 8 && segment.len() == 2 {
+                let a = segment[0];
+                let b = segment[1];
+                let n = ((dst87(a, b) as i32) / 8).max(1);
+                for m in 0..n {
+                    let f0 = m as f32 / n as f32;
+                    let f1 = (m + 1) as f32 / n as f32;
+                    let p0 = Vec2::new(a.x + (b.x - a.x) * f0, a.y + (b.y - a.y) * f0);
+                    let p1 = Vec2::new(a.x + (b.x - a.x) * f1, a.y + (b.y - a.y) * f1);
+                    lines.push((p0, p1));
+                }
+            } else {
+                let v9 = beatmap_version == 9;
+                let pts = approximate_bezier_2015(segment, v9);
+                for j in 1..pts.len() {
+                    lines.push((pts[j - 1], pts[j]));
+                }
+            }
+        }
+        start = i;
     }
 }
 
@@ -476,7 +782,7 @@ pub(crate) fn stable_score_path_position(
         seg.p2
     } else {
         let clamped = time.clamp(seg.time1 as f64, seg.time2 as f64);
-        let frac = (clamped - seg.time1 as f64) as f32 / (seg.time2 - seg.time1) as f32;
+        let frac = 1.0f32 - (seg.time2 as f64 - clamped) as f32 / (seg.time2 - seg.time1) as f32;
         Vec2::new(
             (seg.p2.x - seg.p1.x) * frac + seg.p1.x,
             (seg.p2.y - seg.p1.y) * frac + seg.p1.y,

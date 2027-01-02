@@ -397,9 +397,8 @@ impl ScoreProcessor {
                         HitResult::Meh => 50i64,
                         _ => 0i64,
                     };
-                    self.score_v1 += inc
-                        + ((inc as f64) * combo_before * self.score_mult_v1 * self.mod_mult_v1 / 25.0)
-                            as i64;
+                    let combined_mult = self.score_mult_v1 * self.mod_mult_v1;
+                    self.score_v1 += inc + (combo_before * ((inc / 25) as f64 * combined_mult)) as i64;
                 }
                 _ => {}
             }

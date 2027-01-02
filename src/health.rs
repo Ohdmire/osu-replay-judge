@@ -129,6 +129,28 @@ pub fn compute_drain_rate_stable_for_version(
     hp_drain: f64,
     beatmap_version: i32,
 ) -> (f64, f64, f64) {
+    compute_drain_rate_stable_with_options(
+        objects,
+        drain_start,
+        breaks,
+        hp_drain,
+        beatmap_version,
+        true,
+    )
+}
+
+/// Version- and client-era-aware variant of [`compute_drain_rate_stable`].
+/// When `check_overkill` is `false` (2015 `b20150101` `#gi.#fi::#vT`), the
+/// solver uses a single `if` break check per object and skips the post-object
+/// slider/spinner overkill guard. Breaks with duration `<= 650ms` are ignored.
+pub fn compute_drain_rate_stable_with_options(
+    objects: &[StableHealthObject],
+    drain_start: f64,
+    breaks: &[(f64, f64)],
+    hp_drain: f64,
+    beatmap_version: i32,
+    check_overkill: bool,
+) -> (f64, f64, f64) {
     if objects.is_empty() {
         return (0.00025, 1.0, 1.0);
     }
@@ -138,7 +160,17 @@ pub fn compute_drain_rate_stable_for_version(
     let lowest_hp_end = difficulty_range(hp_drain, 0.99, 0.9, 0.4);
     let hp_recovery_available = difficulty_range(hp_drain, 0.04, 0.02, 0.0);
 
-    let mut breaks: Vec<(f64, f64)> = breaks.to_vec();
+    let mut breaks: Vec<(f64, f64)> = breaks
+        .iter()
+        .copied()
+        .filter(|&(b0, b1)| {
+            if check_overkill {
+                b1 - b0 >= 650.0
+            } else {
+                b1 - b0 > 650.0
+            }
+        })
+        .collect();
     breaks.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
     let mut passive_drain = 0.00025f64; // 0.05 / 200.0
@@ -161,24 +193,36 @@ pub fn compute_drain_rate_stable_for_version(
         for obj in objects {
             let mut break_time = 0.0f64;
             let mut break_cursor = last_time;
-            while current_break < breaks.len() && breaks[current_break].1 <= obj.start {
-                let (b0, b1) = breaks[current_break];
-                if b0 >= last_time {
-                    if beatmap_version < 8 {
-                        // Match `danser-go` v < 8 (`healthprocessor.go`):
-                        // subtract only the break length so both `[last_time, b0]`
-                        // and `[b1, obj.start]` drain.
-                        if b1 > break_cursor {
-                            break_time += b1 - b0.max(break_cursor);
-                            break_cursor = b1;
+            if check_overkill {
+                while current_break < breaks.len() && breaks[current_break].1 <= obj.start {
+                    let (b0, b1) = breaks[current_break];
+                    if b0 >= last_time {
+                        if beatmap_version < 8 {
+                            // Match `danser-go` v < 8 (`healthprocessor.go`):
+                            // subtract only the break length so both `[last_time, b0]`
+                            // and `[b1, obj.start]` drain.
+                            if b1 > break_cursor {
+                                break_time += b1 - b0.max(break_cursor);
+                                break_cursor = b1;
+                            }
+                        } else {
+                            // Match `danser-go` v8+ (`healthprocessor.go`): skip up to the
+                            // break's end so `[pause.End, obj.start]` continues draining.
+                            last_time = b1;
                         }
+                    }
+                    current_break += 1;
+                }
+            } else if current_break < breaks.len() {
+                let (b0, b1) = breaks[current_break];
+                if b0 >= last_time && b1 <= obj.start {
+                    if beatmap_version < 8 {
+                        break_time = b1 - b0;
                     } else {
-                        // Match `danser-go` v8+ (`healthprocessor.go`): skip up to the
-                        // break's end so `[pause.End, obj.start]` continues draining.
                         last_time = b1;
                     }
+                    current_break += 1;
                 }
-                current_break += 1;
             }
 
             let pre = passive_drain * (obj.start - (last_time + break_time)).max(0.0);
@@ -205,7 +249,7 @@ pub fn compute_drain_rate_stable_for_version(
                 add_hp(mult_normal * 0.0085, &mut current_hp, &mut current_hp_uncapped);
             }
 
-            if hp_overkill > 0.0 && current_hp - hp_overkill <= lowest_hp_ever {
+            if check_overkill && hp_overkill > 0.0 && current_hp - hp_overkill <= lowest_hp_ever {
                 fail = true;
                 passive_drain *= 0.96;
                 break;
@@ -635,5 +679,27 @@ mod tests {
         let (drain_v7, _, _) = compute_drain_rate_stable_for_version(&objs_gap, 500.0, &[(4000.0, 7000.0)], 5.0, 7);
         let (drain_v8, _, _) = compute_drain_rate_stable_for_version(&objs_gap, 500.0, &[(4000.0, 7000.0)], 5.0, 8);
         assert!(drain_v7 < drain_v8, "expected drain_v7 ({drain_v7}) < drain_v8 ({drain_v8})");
+    }
+
+    #[test]
+    fn stable_hp_2015_skips_overkill_and_ignores_short_breaks() {
+        // Short break (<= 650ms) must be ignored identically to a map with no breaks.
+        let objs = vec![
+            StableHealthObject { start: 1000.0, end: 1000.0, slider_repeats: 0, slider_ticks: 0, spinner_spins: 0, is_combo_end: false },
+            StableHealthObject { start: 10000.0, end: 10000.0, slider_repeats: 0, slider_ticks: 0, spinner_spins: 0, is_combo_end: true },
+        ];
+        let (d_none, _, _) = compute_drain_rate_stable_with_options(&objs, 500.0, &[], 5.0, 14, false);
+        let (d_short, _, _) = compute_drain_rate_stable_with_options(&objs, 500.0, &[(3000.0, 3650.0)], 5.0, 14, false);
+        assert!((d_none - d_short).abs() < 1e-12, "650ms break must be ignored: {d_none} vs {d_short}");
+
+        // Long slider that drains > 1.0 HP but refills via ticks/repeats:
+        // modern stable triggers `hp_overkill` and lowers passive drain; 2015 skips it.
+        let long_slider = vec![
+            StableHealthObject { start: 1000.0, end: 1000.0, slider_repeats: 0, slider_ticks: 0, spinner_spins: 0, is_combo_end: false },
+            StableHealthObject { start: 1500.0, end: 8000.0, slider_repeats: 20, slider_ticks: 20, spinner_spins: 0, is_combo_end: true },
+        ];
+        let (d_2015, _, _) = compute_drain_rate_stable_with_options(&long_slider, 500.0, &[], 10.0, 14, false);
+        let (d_modern, _, _) = compute_drain_rate_stable_with_options(&long_slider, 500.0, &[], 10.0, 14, true);
+        assert!(d_2015 >= d_modern, "expected 2015 drain ({d_2015}) >= modern overkill-guarded drain ({d_modern})");
     }
 }

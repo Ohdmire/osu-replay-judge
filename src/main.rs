@@ -78,7 +78,7 @@ fn main() {
         }
     };
 
-    let (player_name, header_version, header_mods, header_score, header_combo, h300, h100, h50, hmiss, frames) =
+    let (player_name, header_version, header_timestamp, header_mods, header_score, header_combo, h300, h100, h50, hmiss, frames) =
         if let Some(ref rpath) = replay_path {
             let rep = match replay::decode_file(rpath, map.version) {
                 Ok(r) => r,
@@ -90,6 +90,7 @@ fn main() {
             (
                 rep.header.player_name,
                 rep.header.version,
+                rep.header.timestamp,
                 mod_bits_override.unwrap_or(rep.header.mods),
                 rep.header.total_score,
                 rep.header.max_combo,
@@ -101,7 +102,7 @@ fn main() {
             )
         } else {
             let bits = mod_bits_override.unwrap_or(0) | legacy_bits::AUTO;
-            ("Autoplay".to_string(), 30_000_019, bits, 0, 0, 0, 0, 0, 0, Vec::new())
+            ("Autoplay".to_string(), 30_000_019, 0, bits, 0, 0, 0, 0, 0, 0, Vec::new())
         };
 
     let is_legacy_score = (header_version as i64) < 30_000_000;
@@ -133,7 +134,7 @@ fn main() {
     let mut engine = Engine::new(processed, &mods);
     engine.set_input_block_mode(input_block);
     engine.set_base_difficulty(map.difficulty.hp, map.difficulty.od, map.difficulty.cs);
-    engine.set_legacy_replay_version(header_version);
+    engine.set_legacy_replay_info(header_version, header_timestamp);
     engine.run(&frames);
 
     let score = &engine.score;
